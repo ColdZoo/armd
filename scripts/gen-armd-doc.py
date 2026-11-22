@@ -135,6 +135,32 @@ safety_bits = table(
     ],
 )
 
+safety_reasons = table(
+    ["reason", "触发条件", "动作", "value 示例"],
+    [
+        (
+            f"<code>{esc(r['reason'])}</code>",
+            esc(r["trigger"]),
+            esc(r["action"]),
+            f"<code>{esc(r['value'])}</code>",
+        )
+        for r in SAFETY["protection_reasons"]
+    ],
+)
+
+safety_control_table = table(
+    ["寄存器", "地址/大小", "默认", "作用"],
+    [
+        (
+            f"<code>{esc(r['register'])}</code>",
+            esc(r["addr_size"]),
+            esc(r["default"]),
+            esc(r["role"]),
+        )
+        for r in SAFETY["control_table"]
+    ],
+)
+
 safety_defaults = table(
     ["配置项", "默认", "含义"],
     [
@@ -167,13 +193,17 @@ time.sleep(1)
 print("frames/s ≈", len(frames))
 c.unsubscribe(sub)
 
-# 安全层（v0.2.0）
-print(c.safety("koch_v1_1:follower"))               # stalls / motor_errors / torque / limits / goals / safety
-print(c.state("koch_v1_1:follower")["motor_errors"])
+# 安全层（v0.2.0）+ 硬件保护（v0.3.0）
+print(c.safety("koch_v1_1:follower"))               # 生效安全配置摘要
+st = c.state("koch_v1_1:follower")
+print(st["motor_errors"], st["protections"], st["shutdown"], st["bus_watchdog"], st["health"])
 c.torque_off("koch_v1_1:follower")                  # 应急卸力矩（可传 motors=[3]）
-c.reboot("koch_v1_1:follower", motors=[3])          # Dynamixel Reboot(0x08) 清 latched 0x80
-c.clear_error("koch_v1_1:follower")                 # 清 armd 侧 error/stall 标记
-# c.sim_inject("koch_v1_1:follower", "stall", motors=[3])  # 仅 sim 臂：stall/hardware_error/no_response/clear
+c.estop("koch_v1_1:follower")                       # E-stop：全臂 torque OFF + 清目标（v0.3.0）
+c.reboot("koch_v1_1:follower", motors=[3])          # Dynamixel Reboot(0x08) 清 latched 硬件错误
+c.restore_safety("koch_v1_1:follower")              # 恢复 Shutdown(63)/温度/速度上限为官方默认（v0.3.0）
+c.clear_error("koch_v1_1:follower")                 # 清 armd 侧 error/stall/protection 标记
+# c.sim_inject("sim", "overheat", motors=[3])  # 仅 sim：stall/hardware_error/no_response/transport_error/
+#                                             # overheat/overload/undervoltage/bus_watchdog/servo_shutdown/clear
 
 # 标定档案
 prof = c.profile("koch_v1_1:follower")["profile"]
@@ -197,7 +227,7 @@ TOC = """
   <li><a href="#overview">概览</a></li>
   <li><a href="#quickstart">快速开始</a></li>
   <li><a href="#architecture">架构与队列</a></li>
-  <li><a href="#safety">安全层</a></li>
+  <li><a href="#safety">安全层 / 硬件保护</a></li>
   <li><a href="#install">安装部署</a></li>
   <li><a href="#config">配置参考</a></li>
   <li><a href="#protocol">传输与协议</a></li>
@@ -313,7 +343,7 @@ HTML = f'''<!DOCTYPE html>
       <div class="card"><b>单进程多臂</b><br>一条总线一个 worker 线程；主臂/从臂可同时在线</div>
       <div class="card"><b>RPC + 发布订阅</b><br>Unix socket / TCP 上的 NDJSON；任意语言可接</div>
       <div class="card"><b>标定档案</b><br>zero/sign/grip 由 armd 持有，自动历史快照可恢复</div>
-      <div class="card"><b>安全层</b><br>堵转保护 + 软限位 + 单电机故障隔离（v0.2.0）</div>
+      <div class="card"><b>安全层 + 硬件保护</b><br>堵转/软限位/单电机隔离 + Bus Watchdog/Shutdown/过温欠压/E-stop（v0.3.0）</div>
       <div class="card"><b>ARM 下位机</b><br>交叉编译 aarch64/armv7，systemd + TCP + token</div>
     </div>
     <div class="note">快速判断"该不该用 armd"：只要你的程序需要读/写机械臂舵机，就应该连 armd；
@@ -368,7 +398,7 @@ python3 clients/python/armd_client.py --socket tcp://arm-board.my:8771 --token $
       <li><b>发布背压</b>：每个订阅者一个容量 32 的有界队列，满了丢帧并计数（<code>frames_dropped</code>），慢客户端不拖累总线。</li>
       <li><b>订阅速率</b>：<code>rate_hz ≥ 54</code> 时直通（每个轮询帧都推）；更低频率按时间抽帧。</li>
       <li><b>自愈</b>：连续 3 次传输层读失败判掉线 → <b>先 close 释放 fd</b> 再每 <code>reconnect_sec</code>（默认 2s）重连；连接时 ping 全部电机握手，≥1 个响应即 connected（单电机故障只记 per-motor error）。</li>
-      <li><b>安全层（v0.2.0）</b>：每电机 StallTracker 堵转检测（默认 400ms → torque OFF + goal 回退 + <code>event:"stall"</code>）；写 Goal 前软限位（EEPROM Min/Max）；单电机 hardware error 只标记该电机，不再拖垮整臂 worker。详见 <a href="#safety">安全层</a>。</li>
+      <li><b>安全层（v0.2.0）+ 硬件保护（v0.3.0）</b>：堵转/过载检测（默认 400ms → torque OFF + goal 回退 + <code>event:"stall"</code>）；按 Operating_Mode 的软限位；单电机 hardware error 隔离；硬件层 Bus Watchdog(98)、Shutdown(63) 审计、过温/欠压、Goal PWM/Profile 输出上限、<code>arm.estop</code>。详见 <a href="#safety">安全层</a>。</li>
       <li><b>单实例</b>：打开串口前先拿 <code>&lt;socket&gt;.lock</code>（File::try_lock）；启动时探测已有 socket，活的拒绝抢占、死的清理。</li>
     </ul>
   </section>
@@ -376,11 +406,15 @@ python3 clients/python/armd_client.py --socket tcp://arm-board.my:8771 --token $
   <section class="block" id="safety">
     <h2>{esc(SAFETY["title"])}</h2>
     <div class="warn">{esc(SAFETY["intro"])}</div>
-    <h3>三道防线</h3>
+    <h3>四道防线（v0.3.0）</h3>
     {safety_guardrails}
+    <h3>保护原因（state.protections / event:"protection"）</h3>
+    {safety_reasons}
+    <h3>关键控制表寄存器（X 系列）</h3>
+    {safety_control_table}
     <h3>恢复流程</h3>
     {safety_flows}
-    <h3>硬件 error 位（Hardware_Error_Status=70）</h3>
+    <h3>状态包 ERROR 与 Hardware_Error_Status(70) 位</h3>
     {safety_bits}
     <h3>安全配置默认值</h3>
     {safety_defaults}
@@ -436,9 +470,22 @@ sudo cat /run/armd/identity.json''')}
       "auto_torque_off": true,
       "stall_recover_margin": 20,
       "stall_exclude_motors": [6],
+      "stall_load_pct": 60,
+      "stall_current_ma": 1400,
       "soft_limits": true,
       "soft_limit_mode": "clamp",
-      "soft_limit_margin": 10
+      "soft_limit_margin": 10,
+      "torque_off_on_hardware_error": true,
+      "max_temperature_c": 65,
+      "temperature_warn_c": 55,
+      "min_voltage_v": {"1": 10.5, "2": 10.5, "3": 4.5, "4": 4.5, "5": 4.5, "6": 4.5},
+      "voltage_timeout_ms": 1000,
+      "bus_watchdog_ms": 2000,
+      "goal_max_delta": 1600,
+      "goal_pwm": 800,
+      "profile_velocity_limit": 300,
+      "profile_acceleration_limit": 100,
+      "shutdown_audit": true
     }
   ]
 }''')}
@@ -542,6 +589,27 @@ python3 clients/python/armd_client.py --socket /tmp/armd-sim.sock sim-inject sim
     再给安全的新目标（写入即清除该电机 stall 标记）并 <code>arm.torque(enable=true)</code>。
     夹爪夹住物体时 Goal-Present 长期有偏差属正常——已在 shipped configs 用
     <code>stall_exclude_motors: [6]</code> 排除，不要靠关掉 <code>stall_protection</code> 解决反复触发。</p>
+    <h3>状态包报 Data Range / Data Limit 等错误（低 7 位）</h3>
+    <p>状态包 ERROR 的 <b>bit7 才是硬件 Alert</b>；低 7 位是<b>指令错误码</b>（如 0x04 data_range_error、
+    0x06 data_limit_error），RPC 返回 <code>serial_error</code> 但<b>不会</b> torque off 或标记硬件错误。
+    检查地址/长度/取值范围（写 EEPROM 需先 torque OFF；reject 模式越软限位返回 <code>soft_limit</code>），
+    不要为指令错误去 reboot。真实硬件原因看 <code>motor_errors[].hardware_bits</code>（读寄存 70）。</p>
+    <h3>Bus Watchdog 触发（state.bus_watchdog[id]=255）</h3>
+    <p>daemon 卡死/总线中断后舵机由 Bus Watchdog 自动停止。armd 恢复后会自动 torque off → 写 98=0 清错
+    → goal 回退 → 重新武装（<code>event:"protection"</code> reason=<code>bus_watchdog</code>）。
+    排查进程/总线健康，确认 <code>bus_watchdog_ms</code> 不过小（建议 1000~2000）；重新使能后看门狗自动生效。</p>
+    <h3>过温 / 欠压 / 过载保护事件</h3>
+    <p>看 <code>event:"protection"</code> 与 <code>arm.state.protections[id]</code>（reason=overheat/undervoltage/
+    overload，value 有实测 temp/voltage/load_pct/current_ma）。55~65℃ 只发 temperature_warn（不 torque off）；
+    ≥65℃ 或欠压持续 1s 或负载/电流超阈值才 torque off。排查散热/电源/负载后重新使能。</p>
+    <h3>Shutdown(63) 掩码审计告警 / 恢复安全配置</h3>
+    <p>启动日志提示 Shutdown 掩码缺 overload/electrical shock/overheat 位（被改坏会失去舵机自身硬件保护）。
+    用 <code>arm.restore_safety</code>（要求 torque OFF，自动先卸力）恢复：XL430=0x34(52)/XL330=0x35(53)，
+    并把被调高的 Temperature Limit(72/70) 与 Velocity Limit(265/1620/445) 恢复官方默认。</p>
+    <h3>舵机自己 torque 1→0（servo_shutdown）</h3>
+    <p><code>state.protections[id].reason=servo_shutdown</code>：Shutdown 掩码内的硬件错误命中，舵机自行卸力。
+    按 latched 硬件错误处理（查 motor_errors.hardware_bits → 排除外部故障 → <code>arm.reboot</code>），
+    必要时 <code>arm.restore_safety</code>，再重新使能。</p>
     <h3>单个舵机不动，但其它电机/订阅正常</h3>
     <p>v0.2.0 起单电机故障被隔离：看 <code>arm.list[].motor_errors</code> / <code>arm.state.motor_errors</code>。
     <code>code=128</code> 是 latched 硬件错误（用 <code>arm.reboot</code>）；
@@ -669,7 +737,7 @@ def render_markdown() -> str:
     for e in API["events"]:
         lines += [f"### `{e['event']}`", "", e.get("desc", ""), "", "```json",
                   json.dumps(e.get("fields"), ensure_ascii=False, indent=2), "```", ""]
-    lines += ["## 安全层（stall / 软限位 / 故障隔离）", "", SAFETY["intro"], "", "### 三道防线", ""]
+    lines += ["## 安全层（堵转 / 软限位 / 故障隔离 / 硬件保护）", "", SAFETY["intro"], "", "### 四道防线（v0.3.0）", ""]
     for g in SAFETY["guardrails"]:
         lines += [
             f"#### {g['name']}", "",
@@ -678,12 +746,18 @@ def render_markdown() -> str:
             f"- 观察/验收：{g['observe']}",
             f"- 默认值：`{g['defaults']}`", "",
         ]
-    lines += ["### 恢复流程", ""]
+    lines += ["### 保护原因（state.protections / event:\"protection\"）", "", "| reason | 触发条件 | 动作 | value 示例 |", "|---|---|---|---|"]
+    for r in SAFETY["protection_reasons"]:
+        lines.append(f"| `{r['reason']}` | {r['trigger']} | {r['action']} | `{r['value']}` |")
+    lines += ["", "### 关键控制表寄存器（X 系列）", "", "| 寄存器 | 地址/大小 | 默认 | 作用 |", "|---|---|---|---|"]
+    for r in SAFETY["control_table"]:
+        lines.append(f"| `{r['register']}` | {r['addr_size']} | {r['default']} | {r['role']} |")
+    lines += ["", "### 恢复流程", ""]
     for f in SAFETY["recovery_flows"]:
         lines += [f"#### {f['title']}", ""]
         lines += [f"{i}. {st}" for i, st in enumerate(f["steps"], 1)]
         lines.append("")
-    lines += ["### 硬件 error 位（Hardware_Error_Status=70）", "", "| 位 | 名称 | 含义 |", "|---|---|---|"]
+    lines += ["### 状态包 ERROR 与 Hardware_Error_Status(70) 位", "", "| 位 | 名称 | 含义 |", "|---|---|---|"]
     for b in SAFETY["hardware_error_bits"]:
         lines.append(f"| `{b['mask']}` | `{b['name']}` | {b['meaning']} |")
     lines += ["", "### 安全配置默认值", "", "| 配置项 | 默认 | 含义 |", "|---|---|---|"]

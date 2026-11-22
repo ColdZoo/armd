@@ -33,9 +33,22 @@
       "auto_torque_off": true,
       "stall_recover_margin": 20,
       "stall_exclude_motors": [6],
+      "stall_load_pct": 60,
+      "stall_current_ma": 1400,
       "soft_limits": true,
       "soft_limit_mode": "clamp",
-      "soft_limit_margin": 10
+      "soft_limit_margin": 10,
+      "torque_off_on_hardware_error": true,
+      "max_temperature_c": 65,
+      "temperature_warn_c": 55,
+      "min_voltage_v": {"1": 4.5, "2": 4.5, "3": 4.5, "4": 4.5, "5": 4.5, "6": 4.5},
+      "voltage_timeout_ms": 1000,
+      "bus_watchdog_ms": 2000,
+      "goal_max_delta": 1600,
+      "goal_pwm": 0,
+      "profile_velocity_limit": 300,
+      "profile_acceleration_limit": 100,
+      "shutdown_audit": true
     },
     {
       "id": "koch_v1_1:follower",
@@ -69,9 +82,22 @@
       "auto_torque_off": true,
       "stall_recover_margin": 20,
       "stall_exclude_motors": [6],
+      "stall_load_pct": 60,
+      "stall_current_ma": 1400,
       "soft_limits": true,
       "soft_limit_mode": "clamp",
-      "soft_limit_margin": 10
+      "soft_limit_margin": 10,
+      "torque_off_on_hardware_error": true,
+      "max_temperature_c": 65,
+      "temperature_warn_c": 55,
+      "min_voltage_v": {"1": 10.5, "2": 10.5, "3": 4.5, "4": 4.5, "5": 4.5, "6": 4.5},
+      "voltage_timeout_ms": 1000,
+      "bus_watchdog_ms": 2000,
+      "goal_max_delta": 1600,
+      "goal_pwm": 800,
+      "profile_velocity_limit": 300,
+      "profile_acceleration_limit": 100,
+      "shutdown_audit": true
     }
   ]
 }

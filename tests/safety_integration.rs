@@ -659,6 +659,16 @@ fn is_motor_error_event_for(frame: &Json, motor: u8) -> bool {
         && frame.i64_field("motor") == Some(motor as i64)
 }
 
+/// v0.3.0 订阅事件 `{"event":"protection","motor":N,"reason":...,"action":...}`。
+fn is_protection_event_for(frame: &Json, motor: u8, reasons: &[&str]) -> bool {
+    frame.str_field("event") == Some("protection")
+        && frame.i64_field("motor") == Some(motor as i64)
+        && frame
+            .str_field("reason")
+            .map(|reason| reasons.contains(&reason))
+            .unwrap_or(false)
+}
+
 // ---------------------------------------------------------------- armd 测试进程
 
 const ARM: &str = "sim";
@@ -880,9 +890,65 @@ impl Drop for TestDaemon {
 
 // ---------------------------------------------------------------- 配置构造
 
-/// 与生产 `koch_v1_1` 默认值一致的 sim 臂（便于复现真机行为）。
-fn sim_arm_json(soft_limit_mode: &str, reconnect_sec: f64) -> String {
-    let template = r#"{
+/// sim 臂的测试配置（默认值贴近生产 `koch_v1_1`，v0.3.0 新增硬件保护字段全带上）。
+#[derive(Debug, Clone)]
+struct TestArm {
+    soft_limit_mode: String,
+    reconnect_sec: f64,
+    stall_exclude_motors: Vec<u8>,
+    torque_off_on_hardware_error: bool,
+    max_temperature_c: f64,
+    temperature_warn_c: f64,
+    min_voltage_v: Vec<(u8, f64)>,
+    voltage_timeout_ms: u64,
+    bus_watchdog_ms: u64,
+    goal_max_delta: i64,
+    goal_pwm: i64,
+    profile_velocity_limit: i64,
+    profile_acceleration_limit: i64,
+    stall_load_pct: f64,
+    stall_current_ma: i64,
+    monitor: bool,
+}
+
+impl Default for TestArm {
+    fn default() -> Self {
+        Self {
+            soft_limit_mode: "clamp".into(),
+            reconnect_sec: 0.1,
+            stall_exclude_motors: Vec::new(),
+            torque_off_on_hardware_error: true,
+            max_temperature_c: 65.0,
+            temperature_warn_c: 55.0,
+            min_voltage_v: Vec::new(),
+            voltage_timeout_ms: 1000,
+            bus_watchdog_ms: 0,
+            goal_max_delta: 0,
+            goal_pwm: 0,
+            profile_velocity_limit: 0,
+            profile_acceleration_limit: 0,
+            stall_load_pct: 0.0,
+            stall_current_ma: 0,
+            monitor: false,
+        }
+    }
+}
+
+impl TestArm {
+    fn json(&self) -> String {
+        let min_voltage = self
+            .min_voltage_v
+            .iter()
+            .map(|(id, volts)| format!("\"{id}\":{volts}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let excluded = self
+            .stall_exclude_motors
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let template = r#"{
         "id": "sim",
         "label": "sim arm",
         "sim": true,
@@ -891,16 +957,30 @@ fn sim_arm_json(soft_limit_mode: &str, reconnect_sec: f64) -> String {
         "read_timeout_ms": 30,
         "motors": [1, 2, 3, 4, 5, 6],
         "reconnect_sec": {RECONNECT_SEC},
+        "monitor": {MONITOR},
         "stall_timeout_ms": 250,
         "stall_tolerance": 60,
         "stall_velocity_epsilon": 2,
         "stall_protection": true,
-        "stall_exclude_motors": [],
+        "stall_exclude_motors": [{STALL_EXCLUDE}],
         "auto_torque_off": true,
         "stall_recover_margin": 20,
+        "stall_load_pct": {STALL_LOAD_PCT},
+        "stall_current_ma": {STALL_CURRENT_MA},
         "soft_limits": true,
         "soft_limit_mode": "{SOFT_LIMIT_MODE}",
         "soft_limit_margin": 10,
+        "torque_off_on_hardware_error": {TORQUE_OFF_ON_HW},
+        "max_temperature_c": {MAX_TEMP},
+        "temperature_warn_c": {TEMP_WARN},
+        "min_voltage_v": {{MIN_VOLTAGE}},
+        "voltage_timeout_ms": {VOLTAGE_TIMEOUT_MS},
+        "bus_watchdog_ms": {BUS_WATCHDOG_MS},
+        "goal_max_delta": {GOAL_MAX_DELTA},
+        "shutdown_audit": true,
+        "goal_pwm": {GOAL_PWM},
+        "profile_velocity_limit": {PROFILE_VELOCITY},
+        "profile_acceleration_limit": {PROFILE_ACCELERATION},
         "joint_names": {
             "1": "shoulder_pan",
             "2": "shoulder_lift",
@@ -911,18 +991,60 @@ fn sim_arm_json(soft_limit_mode: &str, reconnect_sec: f64) -> String {
         },
         "profile": "{PROFILE}"
     }"#;
-    template
-        .replace("{SOFT_LIMIT_MODE}", soft_limit_mode)
-        .replace("{RECONNECT_SEC}", &format!("{reconnect_sec}"))
+        let pairs = [
+            ("{RECONNECT_SEC}", format!("{}", self.reconnect_sec)),
+            ("{MONITOR}", self.monitor.to_string()),
+            ("{STALL_EXCLUDE}", excluded),
+            ("{STALL_LOAD_PCT}", format!("{}", self.stall_load_pct)),
+            ("{STALL_CURRENT_MA}", self.stall_current_ma.to_string()),
+            ("{SOFT_LIMIT_MODE}", self.soft_limit_mode.clone()),
+            (
+                "{TORQUE_OFF_ON_HW}",
+                self.torque_off_on_hardware_error.to_string(),
+            ),
+            ("{MAX_TEMP}", format!("{}", self.max_temperature_c)),
+            ("{TEMP_WARN}", format!("{}", self.temperature_warn_c)),
+            ("{MIN_VOLTAGE}", min_voltage),
+            ("{VOLTAGE_TIMEOUT_MS}", self.voltage_timeout_ms.to_string()),
+            ("{BUS_WATCHDOG_MS}", self.bus_watchdog_ms.to_string()),
+            ("{GOAL_MAX_DELTA}", self.goal_max_delta.to_string()),
+            ("{GOAL_PWM}", self.goal_pwm.to_string()),
+            (
+                "{PROFILE_VELOCITY}",
+                self.profile_velocity_limit.to_string(),
+            ),
+            (
+                "{PROFILE_ACCELERATION}",
+                self.profile_acceleration_limit.to_string(),
+            ),
+        ];
+        let mut out = template.to_string();
+        for (token, value) in pairs {
+            out = out.replace(token, &value);
+        }
+        out
+    }
+}
+
+/// 与生产 `koch_v1_1` 默认值一致的 sim 臂（便于复现真机行为）。
+fn sim_arm_json(soft_limit_mode: &str, reconnect_sec: f64) -> String {
+    TestArm {
+        soft_limit_mode: soft_limit_mode.into(),
+        reconnect_sec,
+        ..Default::default()
+    }
+    .json()
 }
 
 /// 指定 `stall_exclude_motors` 的 sim 臂（用于夹爪排除测试）。
 fn sim_arm_json_excluding(soft_limit_mode: &str, reconnect_sec: f64, excluded: &[u8]) -> String {
-    let excluded: Vec<String> = excluded.iter().map(|id| id.to_string()).collect();
-    sim_arm_json(soft_limit_mode, reconnect_sec).replace(
-        "\"stall_exclude_motors\": []",
-        &format!("\"stall_exclude_motors\": [{}]", excluded.join(",")),
-    )
+    TestArm {
+        soft_limit_mode: soft_limit_mode.into(),
+        reconnect_sec,
+        stall_exclude_motors: excluded.to_vec(),
+        ..Default::default()
+    }
+    .json()
 }
 
 fn joint_pos(state: &Json, motor: u8) -> i64 {
@@ -934,6 +1056,74 @@ fn joint_pos(state: &Json, motor: u8) -> i64 {
 fn empty_motor_errors(state: &Json) -> bool {
     // §5：正常时应为 {}；为兼容"字段暂缺"的早期实现，缺字段也当空。
     state.field_is_empty_object("motor_errors")
+}
+
+// ---------------------------------------------------------------- v0.3.0 保护断言辅助
+
+fn torque_of(state: &Json, motor: u8) -> Option<bool> {
+    motor_field(state, "torque", motor).and_then(Json::as_bool)
+}
+
+fn protection_reason(state: &Json, motor: u8) -> Option<String> {
+    motor_field(state, "protections", motor)
+        .and_then(|p| p.str_field("reason"))
+        .map(|s| s.to_string())
+}
+
+fn all_torque(state: &Json, expected: bool) -> bool {
+    state
+        .get("torque")
+        .and_then(Json::as_object)
+        .map(|map| map.len() == 6 && map.values().all(|value| value.as_bool() == Some(expected)))
+        .unwrap_or(false)
+}
+
+fn warnings_contain(result: &Json, needle: &str) -> bool {
+    result
+        .array_field("warnings")
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Json::as_str)
+                .any(|warning| warning.contains(needle))
+        })
+        .unwrap_or(false)
+}
+
+fn read_reg(client: &mut Client, motor: u8, address: u16, length: u16) -> i64 {
+    let result = client.call_ok(
+        "arm.read_register",
+        &format!(r#"{{"arm":"sim","motor":{motor},"address":{address},"length":{length}}}"#),
+    );
+    result
+        .i64_field("value")
+        .unwrap_or_else(|| panic!("read_register({address}, motor {motor}) 缺少 value: {result:?}"))
+}
+
+fn write_reg(client: &mut Client, motor: u8, address: u16, length: u16, value: i64) -> Json {
+    client.call_ok(
+        "arm.write_register",
+        &format!(
+            r#"{{"arm":"sim","motor":{motor},"address":{address},"length":{length},"value":{value}}}"#
+        ),
+    )
+}
+
+fn wait_protection_event(
+    sub: &Subscriber,
+    daemon: &TestDaemon,
+    motor: u8,
+    reasons: &[&str],
+    timeout: Duration,
+) -> Json {
+    sub.wait_for(timeout, |frame| {
+        is_protection_event_for(frame, motor, reasons)
+    })
+    .unwrap_or_else(|| {
+        panic!(
+            "{timeout:?} 内没有收到 motor {motor} 的 protection 事件（reason ∈ {reasons:?}）；armd 日志:\n{}",
+            daemon.log_tail()
+        )
+    })
 }
 
 // ---------------------------------------------------------------- 测试 1：堵转保护
@@ -1116,6 +1306,14 @@ fn single_motor_hardware_error_isolation() {
     let daemon = TestDaemon::spawn("hardware-error", &sim_arm_json("clamp", 0.1));
     let mut client = daemon.connect();
     wait_connected(&mut client, Duration::from_secs(5));
+    // v0.3.0：硬件错误会触发自动 torque OFF，先显式 torque ON 才有可观测的"自动关闭"
+    client.call_ok("arm.torque", r#"{"arm":"sim","enable":true}"#);
+    wait_state(
+        &mut client,
+        Duration::from_secs(2),
+        "所有电机 torque=true",
+        |s| all_torque(s, true),
+    );
 
     let sub = daemon.subscribe(&[ARM], 60.0);
     std::thread::sleep(Duration::from_millis(100));
@@ -1127,7 +1325,7 @@ fn single_motor_hardware_error_isolation() {
         r#"{"arm":"sim","kind":"hardware_error","motors":[3]}"#,
     );
 
-    // 事件：1s 内收到 motor_error，code=0x80
+    // 事件：1s 内收到 motor_error，code=0x80（status alert 位）
     let event = sub
         .wait_for(Duration::from_millis(1000), |f| {
             is_motor_error_event_for(f, 3)
@@ -1156,18 +1354,59 @@ fn single_motor_hardware_error_isolation() {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    // v0.3.0：names 反映 Hardware_Error_Status(70) 的位，而不是 status 字节的 alert 位
     assert!(
-        names.iter().any(|n| n == "hardware_alert"),
-        "motor_error 事件 names 应含 hardware_alert: {event:?}"
+        names.iter().any(|n| n == "overload"),
+        "motor_error 事件 names 应反映 HW=0x20 → overload: {event:?}"
+    );
+    assert!(
+        !names.iter().any(|n| n == "hardware_alert"),
+        "v0.3.0 起 names 不再包含 hardware_alert: {event:?}"
     );
 
-    // 状态：只有电机 3 有 error，整臂仍 connected，其他电机正常
+    // v0.3.0：保护事件 + 自动 torque OFF
+    let protection = wait_protection_event(
+        &sub,
+        &daemon,
+        3,
+        &["hardware_error"],
+        Duration::from_secs(2),
+    );
+    assert_eq!(
+        protection.bool_field("torque_off"),
+        Some(true),
+        "hardware_error 保护事件应 torque_off=true: {protection:?}"
+    );
+
+    // 状态：只有电机 3 有 error（含 hardware_bits=0x20/overload），整臂仍 connected
     let err_state = wait_state(
         &mut client,
-        Duration::from_secs(1),
-        "arm.state.motor_errors[\"3\"].code==128",
-        |s| motor_field(s, "motor_errors", 3).and_then(|e| e.i64_field("code")) == Some(128),
+        Duration::from_secs(2),
+        "arm.state.motor_errors[\"3\"] code=128 & hardware_bits=32",
+        |s| {
+            motor_field(s, "motor_errors", 3)
+                .map(|e| {
+                    e.i64_field("code") == Some(128)
+                        && e.i64_field("hardware_bits") == Some(32)
+                        && e.array_field("names")
+                            .map(|names| names.iter().any(|n| n.as_str() == Some("overload")))
+                            .unwrap_or(false)
+                })
+                .unwrap_or(false)
+        },
     );
+    assert_eq!(
+        torque_of(&err_state, 3),
+        Some(false),
+        "硬件错误应自动 torque OFF 电机 3: {err_state:?}"
+    );
+    for motor in [1u8, 2, 4, 5, 6] {
+        assert_eq!(
+            torque_of(&err_state, motor),
+            Some(true),
+            "其他电机 {motor} 不应被 torque OFF: {err_state:?}"
+        );
+    }
     assert_eq!(
         err_state.bool_field("connected"),
         Some(true),
@@ -1628,6 +1867,727 @@ fn stall_exclude_motors_never_triggers() {
         after.u64_field("seq").unwrap_or(0) > state.u64_field("seq").unwrap_or(0),
         "排除测试期间状态流应继续推进"
     );
+    let _ = daemon;
+}
+
+// ---------------------------------------------------------------- v0.3.0：硬件保护
+
+#[test]
+fn overheat_protection_torques_off_single_motor() {
+    let arm = TestArm {
+        max_temperature_c: 60.0,
+        temperature_warn_c: 55.0,
+        ..Default::default()
+    };
+    let daemon = TestDaemon::spawn("overheat", &arm.json());
+    let mut client = daemon.connect();
+    wait_connected(&mut client, Duration::from_secs(5));
+
+    let sub = daemon.subscribe(&[ARM], 60.0);
+    std::thread::sleep(Duration::from_millis(100));
+    let _ = sub.drain();
+
+    // 保护判定在 1s 周期的健康轮询里（max_temperature_c>0 时即使 monitor=false 也会轮询）
+    let started = Instant::now();
+    client.call_ok(
+        "arm.sim.inject",
+        r#"{"arm":"sim","kind":"overheat","motors":[2]}"#,
+    );
+    let event = wait_protection_event(&sub, &daemon, 2, &["overheat"], Duration::from_millis(2500));
+    eprintln!("[overheat] 事件延迟 {:?}: {event:?}", started.elapsed());
+    assert_eq!(
+        event.str_field("reason"),
+        Some("overheat"),
+        "protection.reason 应为 overheat: {event:?}"
+    );
+    assert_eq!(
+        event.str_field("action"),
+        Some("torque_off"),
+        "overheat 保护动作应为 torque_off: {event:?}"
+    );
+    assert_eq!(
+        event.bool_field("torque_off"),
+        Some(true),
+        "overheat 保护事件 torque_off 应为 true: {event:?}"
+    );
+    let temp = event
+        .get("value")
+        .and_then(|v| v.i64_field("temp"))
+        .unwrap_or(0);
+    assert!(temp >= 60, "protection.value.temp 应 >= 60℃: {event:?}");
+
+    let state = wait_state(
+        &mut client,
+        Duration::from_secs(2),
+        "过温后 torque[2]=false 且 protections[2].reason=overheat",
+        |s| {
+            torque_of(s, 2) == Some(false) && protection_reason(s, 2).as_deref() == Some("overheat")
+        },
+    );
+    assert_eq!(
+        state.bool_field("connected"),
+        Some(true),
+        "过温保护不应断开整臂: {state:?}"
+    );
+    for motor in [1u8, 3, 4, 5, 6] {
+        assert_eq!(
+            torque_of(&state, motor),
+            Some(true),
+            "过温保护不应影响其他电机 {motor}: {state:?}"
+        );
+    }
+    let health_temp = motor_field(&state, "health", 2)
+        .and_then(|h| h.i64_field("temp"))
+        .unwrap_or(0);
+    assert!(
+        health_temp >= 60,
+        "state.health[2].temp 应反映注入的过温: {state:?}"
+    );
+    let protections = state
+        .get("protections")
+        .and_then(Json::as_object)
+        .expect("arm.state 应有 protections");
+    assert_eq!(
+        protections.keys().collect::<Vec<_>>(),
+        vec!["2"],
+        "只应有电机 2 的保护记录: {protections:?}"
+    );
+    let _ = daemon;
+}
+
+#[test]
+fn undervoltage_protection_torques_off() {
+    let arm = TestArm {
+        min_voltage_v: vec![(4, 5.0)],
+        voltage_timeout_ms: 200,
+        ..Default::default()
+    };
+    let daemon = TestDaemon::spawn("undervoltage", &arm.json());
+    let mut client = daemon.connect();
+    wait_connected(&mut client, Duration::from_secs(5));
+
+    let sub = daemon.subscribe(&[ARM], 60.0);
+    std::thread::sleep(Duration::from_millis(100));
+    let _ = sub.drain();
+
+    let started = Instant::now();
+    client.call_ok(
+        "arm.sim.inject",
+        r#"{"arm":"sim","kind":"undervoltage","motors":[4]}"#,
+    );
+    let event = wait_protection_event(&sub, &daemon, 4, &["undervoltage"], Duration::from_secs(3));
+    eprintln!("[undervoltage] 事件延迟 {:?}: {event:?}", started.elapsed());
+    assert_eq!(
+        event.str_field("action"),
+        Some("torque_off"),
+        "undervoltage 保护动作应为 torque_off: {event:?}"
+    );
+    let voltage = event
+        .get("value")
+        .and_then(|v| v.get("voltage"))
+        .and_then(Json::as_f64)
+        .unwrap_or(99.0);
+    assert!(
+        voltage < 5.0,
+        "protection.value.voltage 应 < 5.0V（sim 注入 4.0V）: {event:?}"
+    );
+
+    let state = wait_state(
+        &mut client,
+        Duration::from_secs(2),
+        "欠压后 torque[4]=false 且 protections[4].reason=undervoltage",
+        |s| {
+            torque_of(s, 4) == Some(false)
+                && protection_reason(s, 4).as_deref() == Some("undervoltage")
+        },
+    );
+    assert_eq!(state.bool_field("connected"), Some(true), "{state:?}");
+    for motor in [1u8, 2, 3, 5, 6] {
+        assert_eq!(
+            torque_of(&state, motor),
+            Some(true),
+            "欠压保护不应影响其他电机 {motor}: {state:?}"
+        );
+    }
+    let _ = daemon;
+}
+
+#[test]
+fn overload_protection_uses_load_and_goal_error() {
+    // 夹爪/手腕这类电机常被排除在堵转检测外；过载保护需要"负载高 + 目标偏差持续"
+    let arm = TestArm {
+        stall_load_pct: 60.0,
+        stall_exclude_motors: vec![2, 6],
+        ..Default::default()
+    };
+    let daemon = TestDaemon::spawn("overload", &arm.json());
+    let mut client = daemon.connect();
+    wait_connected(&mut client, Duration::from_secs(5));
+
+    let sub = daemon.subscribe(&[ARM], 60.0);
+    std::thread::sleep(Duration::from_millis(100));
+    let _ = sub.drain();
+
+    client.call_ok("arm.torque", r#"{"arm":"sim","enable":true,"motors":[2]}"#);
+    wait_state(&mut client, Duration::from_secs(2), "torque[2]=true", |s| {
+        torque_of(s, 2) == Some(true)
+    });
+    let present = joint_pos(&client.state(), 2);
+    // 先冻结位置，再给一个够大的目标偏差，最后注入 80% 负载
+    client.call_ok(
+        "arm.sim.inject",
+        r#"{"arm":"sim","kind":"stall","motors":[2]}"#,
+    );
+    client.call_ok(
+        "arm.sync_write",
+        &format!(
+            r#"{{"arm":"sim","address":116,"length":4,"values":{{"2":{}}}}}"#,
+            present + 300
+        ),
+    );
+    client.call_ok(
+        "arm.sim.inject",
+        r#"{"arm":"sim","kind":"overload","motors":[2]}"#,
+    );
+
+    let started = Instant::now();
+    let event = wait_protection_event(&sub, &daemon, 2, &["overload"], Duration::from_secs(4));
+    eprintln!("[overload] 事件延迟 {:?}: {event:?}", started.elapsed());
+    assert_eq!(
+        event.bool_field("torque_off"),
+        Some(true),
+        "overload 保护应 torque OFF: {event:?}"
+    );
+    let load = event
+        .get("value")
+        .and_then(|v| v.get("load_pct"))
+        .and_then(Json::as_f64)
+        .unwrap_or(0.0);
+    assert!(
+        load >= 60.0,
+        "protection.value.load_pct 应 >= stall_load_pct=60（sim 注入 80%）: {event:?}"
+    );
+
+    let state = wait_state(
+        &mut client,
+        Duration::from_secs(3),
+        "过载后 torque[2]=false 且 protections[2].reason=overload",
+        |s| {
+            torque_of(s, 2) == Some(false) && protection_reason(s, 2).as_deref() == Some("overload")
+        },
+    );
+    assert_eq!(state.bool_field("connected"), Some(true), "{state:?}");
+    // 电机 2 在 stall_exclude_motors 里 → 不应产生堵转保护
+    assert!(
+        motor_field(&state, "stalls", 2).is_none(),
+        "被排除的电机 2 不应触发 stall: {state:?}"
+    );
+    for motor in [1u8, 3, 4, 5, 6] {
+        assert_eq!(
+            torque_of(&state, motor),
+            Some(true),
+            "过载保护不应影响其他电机 {motor}: {state:?}"
+        );
+    }
+    let _ = daemon;
+}
+
+#[test]
+fn bus_watchdog_recovered_and_rearmed() {
+    let arm = TestArm {
+        bus_watchdog_ms: 1000,
+        ..Default::default()
+    };
+    let daemon = TestDaemon::spawn("bus-watchdog", &arm.json());
+    let mut client = daemon.connect();
+    wait_connected(&mut client, Duration::from_secs(5));
+
+    // 1000ms / 20ms 单位 = 50；连接时对全部电机武装
+    let armed = wait_state(
+        &mut client,
+        Duration::from_secs(3),
+        "state.bus_watchdog 全为 50",
+        |s| {
+            s.get("bus_watchdog")
+                .and_then(Json::as_object)
+                .map(|map| {
+                    (1u8..=6)
+                        .all(|motor| map.get(&motor.to_string()).and_then(Json::as_u64) == Some(50))
+                })
+                .unwrap_or(false)
+        },
+    );
+    eprintln!("[bus_watchdog] 连接时武装: {:?}", armed.get("bus_watchdog"));
+
+    let sub = daemon.subscribe(&[ARM], 60.0);
+    std::thread::sleep(Duration::from_millis(100));
+    let _ = sub.drain();
+
+    client.call_ok(
+        "arm.sim.inject",
+        r#"{"arm":"sim","kind":"bus_watchdog","motors":[5]}"#,
+    );
+    let event = wait_protection_event(&sub, &daemon, 5, &["bus_watchdog"], Duration::from_secs(3));
+    eprintln!("[bus_watchdog] 事件: {event:?}");
+    assert_eq!(
+        event.bool_field("torque_off"),
+        Some(true),
+        "bus_watchdog 保护应 torque OFF: {event:?}"
+    );
+
+    // 恢复：清 0xFF 错误 → 重新武装成 50（不是 255）
+    std::thread::sleep(Duration::from_millis(1200));
+    let state = wait_state(
+        &mut client,
+        Duration::from_secs(3),
+        "看门狗恢复为 50 且 torque[5]=false",
+        |s| {
+            torque_of(s, 5) == Some(false)
+                && motor_field(s, "bus_watchdog", 5).and_then(Json::as_u64) == Some(50)
+        },
+    );
+    let watchdog = motor_field(&state, "bus_watchdog", 5).and_then(Json::as_u64);
+    assert_eq!(
+        watchdog,
+        Some(50),
+        "Bus Watchdog 应清错并重新武装为 50（不是 255）: {state:?}"
+    );
+    assert_eq!(state.bool_field("connected"), Some(true), "{state:?}");
+    for motor in [1u8, 2, 3, 4, 6] {
+        assert_eq!(
+            torque_of(&state, motor),
+            Some(true),
+            "看门狗保护不应影响其他电机 {motor}: {state:?}"
+        );
+    }
+    let _ = daemon;
+}
+
+#[test]
+fn estop_torques_off_all_and_clears_goals() {
+    let daemon = TestDaemon::spawn("estop", &sim_arm_json("clamp", 0.1));
+    let mut client = daemon.connect();
+    wait_connected(&mut client, Duration::from_secs(5));
+
+    let sub = daemon.subscribe(&[ARM], 60.0);
+    std::thread::sleep(Duration::from_millis(100));
+    let _ = sub.drain();
+
+    client.call_ok("arm.torque", r#"{"arm":"sim","enable":true}"#);
+    wait_state(
+        &mut client,
+        Duration::from_secs(2),
+        "estop 前所有 torque=true",
+        |s| all_torque(s, true),
+    );
+    // 先制造一个非空 goals，验证 E-stop 会清掉
+    let present = joint_pos(&client.state(), 1);
+    client.call_ok(
+        "arm.sync_write",
+        &format!(
+            r#"{{"arm":"sim","address":116,"length":4,"values":{{"1":{}}}}}"#,
+            present + 200
+        ),
+    );
+    wait_state(
+        &mut client,
+        Duration::from_secs(2),
+        "estop 前 goals[1] 存在",
+        |s| motor_field(s, "goals", 1).and_then(Json::as_i64).is_some(),
+    );
+
+    let result = client.call_ok("arm.estop", r#"{"arm":"sim"}"#);
+    assert_eq!(
+        result.bool_field("ok"),
+        Some(true),
+        "arm.estop 应成功: {result:?}"
+    );
+    let motors = result
+        .get("motors")
+        .and_then(Json::as_array)
+        .expect("estop.motors");
+    assert_eq!(motors.len(), 6, "estop.motors 应包含 6 个电机: {result:?}");
+    if let Some(torque) = result.get("torque").and_then(Json::as_object) {
+        assert_eq!(torque.len(), 6, "estop.torque 应包含 6 个电机");
+        assert!(
+            torque.values().all(|v| v.as_bool() == Some(false)),
+            "estop.torque 应全部 false: {result:?}"
+        );
+    }
+
+    let event = sub
+        .wait_for(Duration::from_secs(2), |frame| {
+            frame.str_field("event") == Some("estop")
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "arm.estop 后 2s 内没收到 event:\"estop\"；armd 日志:\n{}",
+                daemon.log_tail()
+            )
+        });
+    assert_eq!(
+        event.array_field("motors").map(|m| m.len()),
+        Some(6),
+        "estop 事件 motors 应包含 6 个电机: {event:?}"
+    );
+
+    let state = wait_state(
+        &mut client,
+        Duration::from_secs(2),
+        "estop 后全部 torque=false 且 goals 清空",
+        |s| all_torque(s, false) && s.field_is_empty_object("goals"),
+    );
+    assert_eq!(state.bool_field("connected"), Some(true), "{state:?}");
+    assert!(
+        state.field_is_empty_object("goals"),
+        "E-stop 后 goals 应清空: {state:?}"
+    );
+    let _ = daemon;
+}
+
+#[test]
+fn restore_safety_restores_shutdown_and_limits() {
+    let daemon = TestDaemon::spawn("restore-safety", &sim_arm_json("clamp", 0.1));
+    let mut client = daemon.connect();
+    wait_connected(&mut client, Duration::from_secs(5));
+
+    // sim 舵机型号 = XL430-W250 → 官方默认 Shutdown = 0x34 = 52，Temperature Limit 72，Velocity Limit 265
+    wait_state(
+        &mut client,
+        Duration::from_secs(3),
+        "连接时读到 shutdown[1]=52",
+        |s| motor_field(s, "shutdown", 1).and_then(Json::as_u64) == Some(52),
+    );
+    // 写 EEPROM 前先 torque OFF（真机要求）
+    client.call_ok("arm.torque", r#"{"arm":"sim","enable":false}"#);
+    wait_state(
+        &mut client,
+        Duration::from_secs(2),
+        "全部 torque=false",
+        |s| all_torque(s, false),
+    );
+
+    // 把 Shutdown / Temperature Limit / Velocity Limit 都改坏
+    write_reg(&mut client, 1, 63, 1, 0);
+    wait_state(
+        &mut client,
+        Duration::from_secs(2),
+        "shutdown[1] 被改为 0",
+        |s| motor_field(s, "shutdown", 1).and_then(Json::as_u64) == Some(0),
+    );
+    write_reg(&mut client, 1, 31, 1, 100);
+    write_reg(&mut client, 1, 44, 4, 2000);
+    assert_eq!(read_reg(&mut client, 1, 63, 1), 0, "Shutdown 已改为 0");
+    assert_eq!(
+        read_reg(&mut client, 1, 31, 1),
+        100,
+        "Temperature Limit 已改为 100"
+    );
+    assert_eq!(
+        read_reg(&mut client, 1, 44, 4),
+        2000,
+        "Velocity Limit 已改为 2000"
+    );
+
+    let result = client.call_ok("arm.restore_safety", r#"{"arm":"sim","motors":[1]}"#);
+    eprintln!("[restore_safety] {result:?}");
+    assert_eq!(
+        result.bool_field("ok"),
+        Some(true),
+        "arm.restore_safety 应成功: {result:?}"
+    );
+    let motor = result
+        .get("motors")
+        .and_then(|m| m.get("1"))
+        .unwrap_or_else(|| panic!("restore_safety.motors[\"1\"] 缺失: {result:?}"));
+    assert_eq!(
+        motor.i64_field("model"),
+        Some(1060),
+        "sim 型号应为 XL430: {motor:?}"
+    );
+    assert_eq!(
+        motor.str_field("model_name"),
+        Some("XL430-W250"),
+        "型号名应对: {motor:?}"
+    );
+    let shutdown = motor.get("shutdown").expect("shutdown 明细");
+    assert_eq!(
+        shutdown.i64_field("old"),
+        Some(0),
+        "shutdown.old: {shutdown:?}"
+    );
+    assert_eq!(
+        shutdown.i64_field("new"),
+        Some(52),
+        "shutdown.new: {shutdown:?}"
+    );
+    assert_eq!(
+        shutdown.bool_field("ok"),
+        Some(true),
+        "shutdown.ok: {shutdown:?}"
+    );
+    let temp = motor
+        .get("temperature_limit")
+        .expect("temperature_limit 明细");
+    assert_eq!(temp.i64_field("old"), Some(100), "temp.old: {temp:?}");
+    assert_eq!(temp.i64_field("new"), Some(72), "temp.new: {temp:?}");
+    assert_eq!(temp.bool_field("ok"), Some(true), "temp.ok: {temp:?}");
+    let velocity = motor.get("velocity_limit").expect("velocity_limit 明细");
+    assert_eq!(
+        velocity.i64_field("old"),
+        Some(2000),
+        "vel.old: {velocity:?}"
+    );
+    assert_eq!(
+        velocity.i64_field("new"),
+        Some(265),
+        "vel.new: {velocity:?}"
+    );
+    assert_eq!(
+        velocity.bool_field("ok"),
+        Some(true),
+        "vel.ok: {velocity:?}"
+    );
+    assert_eq!(motor.bool_field("ok"), Some(true), "motor.ok: {motor:?}");
+
+    assert_eq!(read_reg(&mut client, 1, 63, 1), 52, "Shutdown 应恢复为 52");
+    assert_eq!(
+        read_reg(&mut client, 1, 31, 1),
+        72,
+        "Temperature Limit 应恢复为 72"
+    );
+    assert_eq!(
+        read_reg(&mut client, 1, 44, 4),
+        265,
+        "Velocity Limit 应恢复为 265"
+    );
+    wait_state(
+        &mut client,
+        Duration::from_secs(2),
+        "state.shutdown[1] 恢复为 52",
+        |s| motor_field(s, "shutdown", 1).and_then(Json::as_u64) == Some(52),
+    );
+    let _ = daemon;
+}
+
+#[test]
+fn goal_max_delta_clamps_single_goal_write() {
+    let arm = TestArm {
+        goal_max_delta: 100,
+        ..Default::default()
+    };
+    let daemon = TestDaemon::spawn("goal-max-delta", &arm.json());
+    let mut client = daemon.connect();
+    wait_connected(&mut client, Duration::from_secs(5));
+
+    let present = joint_pos(&client.state(), 1);
+    let result = client.call_ok(
+        "arm.sync_write",
+        &format!(
+            r#"{{"arm":"sim","address":116,"length":4,"values":{{"1":{}}}}}"#,
+            present + 5000
+        ),
+    );
+    assert_eq!(
+        result.bool_field("ok"),
+        Some(true),
+        "goal_max_delta 夹紧不是错误，应返回 ok: {result:?}"
+    );
+    let applied = applied_for_motor(&result, 1)
+        .unwrap_or_else(|| panic!("应返回 clamped[\"1\"].applied: {result:?}"));
+    assert_eq!(
+        clamped_for_motor(&result, 1),
+        Some(true),
+        "clamped 标记应为 true: {result:?}"
+    );
+    assert!(
+        warnings_contain(&result, "goal_max_delta"),
+        "warnings 应包含 goal_max_delta 说明: {result:?}"
+    );
+    assert!(
+        applied <= present + 101 && applied >= present + 99,
+        "单次目标增量应夹到 present+goal_max_delta={}（±1 抖动），实际 applied={applied}（present={present}）: {result:?}",
+        present + 100
+    );
+    wait_state(
+        &mut client,
+        Duration::from_secs(2),
+        "state.goals[1] == 夹紧后的 applied",
+        |s| motor_field(s, "goals", 1).and_then(Json::as_i64) == Some(applied),
+    );
+    let _ = daemon;
+}
+
+#[test]
+fn output_limits_applied_at_connect_and_after_reboot() {
+    let arm = TestArm {
+        goal_pwm: 500,
+        profile_velocity_limit: 300,
+        profile_acceleration_limit: 100,
+        ..Default::default()
+    };
+    let daemon = TestDaemon::spawn("output-limits", &arm.json());
+    let mut client = daemon.connect();
+    wait_connected(&mut client, Duration::from_secs(5));
+
+    // state.safety 摘要要带上新字段
+    let state = wait_state(
+        &mut client,
+        Duration::from_secs(2),
+        "safety 摘要含输出限制/保护配置",
+        |s| {
+            let safety = s.get("safety").unwrap_or(&Json::Null);
+            safety.i64_field("goal_pwm") == Some(500)
+                && safety.i64_field("profile_velocity_limit") == Some(300)
+                && safety.i64_field("profile_acceleration_limit") == Some(100)
+                && safety.bool_field("torque_off_on_hardware_error") == Some(true)
+                && safety.i64_field("goal_max_delta") == Some(0)
+        },
+    );
+    assert!(
+        state.get("safety").is_some(),
+        "arm.state 应有 safety: {state:?}"
+    );
+
+    // 连接时写入 RAM 输出限制：Goal PWM(100,2B) / Profile Velocity(112,4B) / Acceleration(108,4B)
+    assert_eq!(
+        read_reg(&mut client, 1, 100, 2),
+        500,
+        "Goal_PWM 应在连接时写入 500"
+    );
+    assert_eq!(
+        read_reg(&mut client, 1, 112, 4),
+        300,
+        "Profile_Velocity 应写入 300"
+    );
+    assert_eq!(
+        read_reg(&mut client, 1, 108, 4),
+        100,
+        "Profile_Acceleration 应写入 100"
+    );
+
+    // 客户端写无限值（0）会被夹紧 + 警告
+    let velocity = write_reg(&mut client, 1, 112, 4, 0);
+    assert!(
+        warnings_contain(&velocity, "Profile_Velocity"),
+        "写 Profile_Velocity=0 应被限制并警告: {velocity:?}"
+    );
+    assert_eq!(
+        read_reg(&mut client, 1, 112, 4),
+        300,
+        "Profile_Velocity 应被限制为 300"
+    );
+    let acceleration = write_reg(&mut client, 1, 108, 4, 0);
+    assert!(
+        warnings_contain(&acceleration, "Profile_Acceleration"),
+        "写 Profile_Acceleration=0 应被限制并警告: {acceleration:?}"
+    );
+    assert_eq!(read_reg(&mut client, 1, 108, 4), 100);
+    let pwm = write_reg(&mut client, 1, 100, 2, 900);
+    assert!(
+        warnings_contain(&pwm, "Goal_PWM"),
+        "写 Goal_PWM=900 应被限制并警告: {pwm:?}"
+    );
+    assert_eq!(read_reg(&mut client, 1, 100, 2), 500);
+
+    // Reboot 后 RAM 复位（0），连接流程必须重新应用输出限制
+    let reboot = client.call_ok("arm.reboot", r#"{"arm":"sim","motors":[1]}"#);
+    assert_eq!(
+        reboot.bool_field("ok"),
+        Some(true),
+        "reboot 应成功: {reboot:?}"
+    );
+    assert!(
+        reboot
+            .array_field("rebooted")
+            .map(|ids| ids.iter().filter_map(Json::as_i64).any(|id| id == 1))
+            .unwrap_or(false),
+        "rebooted 应包含 1: {reboot:?}"
+    );
+    assert_eq!(
+        read_reg(&mut client, 1, 100, 2),
+        500,
+        "reboot 后 Goal_PWM 应重新应用"
+    );
+    assert_eq!(
+        read_reg(&mut client, 1, 112, 4),
+        300,
+        "reboot 后 Profile_Velocity 应重新应用"
+    );
+    assert_eq!(
+        read_reg(&mut client, 1, 108, 4),
+        100,
+        "reboot 后 Profile_Acceleration 应重新应用"
+    );
+    wait_connected(&mut client, Duration::from_secs(3));
+    let _ = daemon;
+}
+
+#[test]
+fn servo_shutdown_detected_as_protection() {
+    let daemon = TestDaemon::spawn("servo-shutdown", &sim_arm_json("clamp", 0.1));
+    let mut client = daemon.connect();
+    wait_connected(&mut client, Duration::from_secs(5));
+
+    let sub = daemon.subscribe(&[ARM], 60.0);
+    std::thread::sleep(Duration::from_millis(100));
+    let _ = sub.drain();
+
+    client.call_ok("arm.torque", r#"{"arm":"sim","enable":true}"#);
+    wait_state(
+        &mut client,
+        Duration::from_secs(2),
+        "全部 torque=true",
+        |s| all_torque(s, true),
+    );
+
+    // servo_shutdown：舵机自己把 torque 清零 + latched 硬件错误 → 保护事件（servo_shutdown/hardware_error 都接受）
+    client.call_ok(
+        "arm.sim.inject",
+        r#"{"arm":"sim","kind":"servo_shutdown","motors":[6]}"#,
+    );
+    let event = wait_protection_event(
+        &sub,
+        &daemon,
+        6,
+        &["servo_shutdown", "hardware_error"],
+        Duration::from_secs(3),
+    );
+    eprintln!("[servo_shutdown] 事件: {event:?}");
+    assert_eq!(
+        event.bool_field("torque_off"),
+        Some(true),
+        "servo_shutdown 保护应 torque OFF: {event:?}"
+    );
+
+    let state = wait_state(
+        &mut client,
+        Duration::from_secs(2),
+        "torque[6]=false 且 protections[6] 是 servo_shutdown/hardware_error",
+        |s| {
+            torque_of(s, 6) == Some(false)
+                && matches!(
+                    protection_reason(s, 6).as_deref(),
+                    Some("servo_shutdown") | Some("hardware_error")
+                )
+        },
+    );
+    assert_eq!(state.bool_field("connected"), Some(true), "{state:?}");
+    // latched 硬件错误原因可读（HW bit overload=0x20 → hardware_bits=32）
+    if let Some(error) = motor_field(&state, "motor_errors", 6) {
+        assert_eq!(
+            error.i64_field("hardware_bits"),
+            Some(32),
+            "servo_shutdown 应留下 hardware_bits=32 的可诊断信息: {error:?}"
+        );
+    }
+    for motor in [1u8, 2, 3, 4, 5] {
+        assert_eq!(
+            torque_of(&state, motor),
+            Some(true),
+            "servo_shutdown 不应影响其他电机 {motor}: {state:?}"
+        );
+    }
     let _ = daemon;
 }
 

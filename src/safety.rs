@@ -18,9 +18,21 @@ pub const POSITION_MAX: i64 = 4095;
 pub const EXTENDED_POSITION_MIN: i64 = -1_048_575;
 pub const EXTENDED_POSITION_MAX: i64 = 1_048_575;
 
-/// 状态包 error 字节 / Hardware_Error_Status(70) 的 bit 含义（X 系列）。
-/// bit7（0x80）是 alert：舵机已 latch 硬件错误，必须 Reboot 或断电才能清除。
-const KNOWN_ERROR_BITS: [(u8, &str); 5] = [
+/// 状态包 ERROR 字段的 bit 定义（Protocol 2.0）：
+/// bit7 = Alert（舵机有 latched 硬件错误）；bits6~0 = **指令错误码**（不是硬件错误位！）。
+/// 真正的硬件错误类型要从 Hardware_Error_Status(70) 读取（见 [`hardware_status_names`]）。
+const STATUS_ERROR_BITS: [(u8, &str); 7] = [
+    (0x01, "result_fail"),
+    (0x02, "instruction_error"),
+    (0x03, "crc_error"),
+    (0x04, "data_range_error"),
+    (0x05, "data_length_error"),
+    (0x06, "data_limit_error"),
+    (0x07, "access_error"),
+];
+
+/// Hardware_Error_Status(70) 的 bit 含义（X 系列；0x08 motor encoder 仅 XL430）。
+const HARDWARE_STATUS_BITS: [(u8, &str); 5] = [
     (0x01, "input_voltage"),
     (0x04, "overheating"),
     (0x08, "motor_encoder"),
@@ -28,53 +40,96 @@ const KNOWN_ERROR_BITS: [(u8, &str); 5] = [
     (0x20, "overload"),
 ];
 
-const RESERVED_BIT_NAMES: [&str; 8] = [
-    "reserved_bit_0",
-    "reserved_bit_1",
-    "reserved_bit_2",
-    "reserved_bit_3",
-    "reserved_bit_4",
-    "reserved_bit_5",
-    "reserved_bit_6",
-    "reserved_bit_7",
-];
-
-/// 把 error 字节翻译成人类可读的 bit 名列表（0x80 在最前，未知 bit 标 reserved）。
-pub fn hardware_error_names(code: u8) -> Vec<&'static str> {
+/// 状态包 ERROR 字段的 bit 名（bit7=hardware_alert，低 7 位是指令错误码）。
+pub fn status_error_names(code: u8) -> Vec<&'static str> {
     let mut names = Vec::new();
     if code & 0x80 != 0 {
         names.push("hardware_alert");
     }
-    for (bit, name) in KNOWN_ERROR_BITS {
-        if code & bit != 0 {
+    let low = code & 0x7F;
+    for (value, name) in STATUS_ERROR_BITS {
+        if low == value {
+            names.push(name);
+            return names;
+        }
+    }
+    if low & 0x08 != 0 {
+        names.push("unknown_instruction_error");
+    }
+    names
+}
+
+/// 状态包 ERROR 字段的说明；alert 时提示去读 Hardware_Error_Status(70) 并 reboot。
+pub fn status_error_message(code: u8) -> String {
+    let names = if status_error_names(code).is_empty() {
+        "unknown".to_string()
+    } else {
+        status_error_names(code).join("|")
+    };
+    if code & 0x80 != 0 {
+        format!("status error 0x{code:02X} ({names})：舵机有 latched 硬件错误，读 Hardware_Error_Status(70) 看原因，需 arm.reboot 清除")
+    } else {
+        format!("status error 0x{code:02X} ({names})：这是指令/协议错误（不是硬件 latch）")
+    }
+}
+
+/// Hardware_Error_Status(70) 的 bit 名。
+pub fn hardware_status_names(bits: u8) -> Vec<&'static str> {
+    let mut names = Vec::new();
+    if bits & 0x80 != 0 {
+        names.push("hardware_alert");
+    }
+    for (bit, name) in HARDWARE_STATUS_BITS {
+        if bits & bit != 0 {
             names.push(name);
         }
     }
-    let known_mask = 0x80 | KNOWN_ERROR_BITS.iter().fold(0u8, |acc, (bit, _)| acc | bit);
-    let reserved = code & !known_mask;
-    for (bit, name) in RESERVED_BIT_NAMES.iter().enumerate() {
+    let known = 0x80 | HARDWARE_STATUS_BITS.iter().fold(0u8, |a, (b, _)| a | b);
+    let reserved = bits & !known;
+    for bit in 0..8 {
         if reserved & (1u8 << bit) != 0 {
-            names.push(name);
+            names.push("reserved_bit");
         }
     }
     names
 }
 
-/// 面向人的错误说明。latched（0x80）时明确提示用 `arm.reboot` 清除。
-pub fn hardware_error_message(code: u8) -> String {
-    let names = hardware_error_names(code);
-    let names = if names.is_empty() {
+/// Hardware_Error_Status(70) 的说明；latched 时提示 reboot。
+pub fn hardware_status_message(bits: u8) -> String {
+    let names = if hardware_status_names(bits).is_empty() {
         "unknown".to_string()
     } else {
-        names.join("|")
+        hardware_status_names(bits).join("|")
     };
-    if code & 0x80 != 0 {
-        format!(
-            "hardware error 0x{code:02X} ({names})：舵机已 latch 保护状态，需 arm.reboot 清除（或物理断电）"
-        )
-    } else {
-        format!("hardware error 0x{code:02X} ({names})")
-    }
+    format!("hardware error 0x{bits:02X} ({names})：latched，需 arm.reboot 清除（或物理断电）")
+}
+
+// ---------------------------------------------------------------- Shutdown 审计
+
+/// Shutdown(63) 里每个硬件错误位对应的保护名。
+const SHUTDOWN_BITS: [(u8, &str); 4] = [
+    (0x01, "input_voltage"),
+    (0x04, "overheating"),
+    (0x10, "electrical_shock"),
+    (0x20, "overload"),
+];
+
+/// Shutdown 掩码缺少哪些必须的硬件保护位（overload / electrical_shock / overheating）。
+pub fn shutdown_mask_missing(mask: u8) -> Vec<&'static str> {
+    SHUTDOWN_BITS
+        .iter()
+        .filter(|(bit, name)| *name != "input_voltage" && mask & bit == 0)
+        .map(|(_, name)| *name)
+        .collect()
+}
+
+/// Shutdown 掩码里已启用的保护位名。
+pub fn shutdown_mask_names(mask: u8) -> Vec<&'static str> {
+    SHUTDOWN_BITS
+        .iter()
+        .filter(|(bit, _)| mask & bit != 0)
+        .map(|(_, name)| *name)
+        .collect()
 }
 
 // ---------------------------------------------------------------- 软限位
@@ -290,30 +345,41 @@ mod tests {
     // ------------------------------------------------------------ 错误位
 
     #[test]
-    fn error_names_alert_and_known_bits() {
-        assert_eq!(hardware_error_names(0x80), vec!["hardware_alert"]);
-        assert_eq!(hardware_error_names(0x20), vec!["overload"]);
+    fn status_error_names_alert_vs_instruction() {
+        assert_eq!(status_error_names(0x80), vec!["hardware_alert"]);
+        assert_eq!(status_error_names(0x84), vec!["hardware_alert", "data_range_error"]);
+        assert_eq!(status_error_names(0x04), vec!["data_range_error"]);
+        assert_eq!(status_error_names(0x07), vec!["access_error"]);
+        assert!(status_error_message(0x04).contains("不是硬件 latch"));
+        assert!(status_error_message(0x80).contains("arm.reboot"));
+    }
+
+    #[test]
+    fn hardware_status_names_bits() {
+        assert_eq!(hardware_status_names(0x20), vec!["overload"]);
         assert_eq!(
-            hardware_error_names(0x01 | 0x04 | 0x80),
-            vec!["hardware_alert", "input_voltage", "overheating"]
+            hardware_status_names(0x04 | 0x10 | 0x20),
+            vec!["overheating", "electrical_shock", "overload"]
         );
-        assert_eq!(hardware_error_names(0x00), Vec::<&str>::new());
+        assert!(hardware_status_names(0x80).contains(&"hardware_alert"));
+        assert!(hardware_status_message(0x20).contains("arm.reboot"));
+        assert_eq!(hardware_status_names(0), Vec::<&str>::new());
     }
 
-    #[test]
-    fn error_names_reserved_bits() {
-        // 0x42 = reserved bit6 + reserved bit1
-        assert_eq!(hardware_error_names(0x42), vec!["reserved_bit_1", "reserved_bit_6"]);
-    }
+    // ------------------------------------------------------------ Shutdown 审计
 
     #[test]
-    fn error_message_mentions_reboot_for_latched() {
-        let msg = hardware_error_message(0x80);
-        assert!(msg.contains("arm.reboot"), "{msg}");
-        assert!(msg.contains("0x80"), "{msg}");
-        let msg2 = hardware_error_message(0x20);
-        assert!(msg2.contains("overload"), "{msg2}");
-        assert!(!msg2.contains("arm.reboot"), "非 latched 错误不必提示 reboot: {msg2}");
+    fn shutdown_mask_audit() {
+        // 官方默认：XL430=0x34 / XL330=0x35
+        assert!(shutdown_mask_missing(0x34).is_empty());
+        assert!(shutdown_mask_missing(0x35).is_empty());
+        // 被改成 0 的掩码（真机主臂现状）必须报缺 overload/electrical_shock/overheating
+        assert_eq!(
+            shutdown_mask_missing(0),
+            vec!["overheating", "electrical_shock", "overload"]
+        );
+        assert_eq!(shutdown_mask_missing(0x04 | 0x20), vec!["electrical_shock"]);
+        assert_eq!(shutdown_mask_names(0x35), vec!["input_voltage", "overheating", "electrical_shock", "overload"]);
     }
 
     // ------------------------------------------------------------ 软限位

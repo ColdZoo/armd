@@ -45,15 +45,15 @@
 ```rust
 pub const INST_REBOOT: u8 = 0x08;
 pub const ADDR_MAX_POSITION_LIMIT: u16 = 48;   // 2B, EEPROM
-pub const ADDR_MIN_POSITION_LIMIT: u16 = 50;   // 2B, EEPROM
+pub const ADDR_MIN_POSITION_LIMIT: u16 = 52;   // 4B, EEPROM（v0.2.0 误写 50）
 pub const ADDR_HARDWARE_ERROR_STATUS: u16 = 70; // 1B, RAM
 pub const ADDR_PRESENT_VELOCITY: u16 = 128;    // 4B
 // ADDR_PRESENT_POSITION 132 / TEMPERATURE 146 / INPUT_VOLTAGE 144 保持
 pub fn reboot_packet(id: u8) -> Vec<u8>;       // packet(INST_REBOOT, id, &[])
 /// 轮询窗口 addr=128 len=8：前 4 字节 Present_Velocity，后 4 字节 Present_Position
 pub fn velocity_position(data: &[u8]) -> Option<(i64, i64)>;
-/// EEPROM 48/50 的 4 字节窗口：Max(2B) + Min(2B)
-pub fn position_limits(data: &[u8]) -> Option<(i64, i64)>; // (min, max)
+/// 单个 EEPROM Position Limit 的 4 字节值（Max 地址 48 / Min 地址 52）
+pub fn position_limit(data: &[u8]) -> Option<i64>;
 ```
 
 ### 3.2 `src/port.rs`
@@ -109,7 +109,7 @@ impl Link {
 - `SimPort`：仿真完整寄存器与动力学：
   - 位置按速度向 goal 移动（默认 1500 counts/s，60Hz 轮询下每帧 ~25 counts），velocity 据此估算；
   - 支持 sync_read：`128/8`（velocity+position）、`132/4`、`64/1`、`48/4`、`70/1`、`116/4`、`144/3`；
-  - 支持 sync_write/write_register：`64`（torque）、`116`（goal）、`48/50`（limits）；
+  - 支持 sync_write/write_register：`64`（torque）、`116`（goal）、`48/52`（limits，4B）；
   - `inject_fault`: `"stall"`（该电机当前姿态被顶住：位置冻结、velocity=0，goal 仍被记录）、
     `"hardware_error"`（sync_read 对该电机返回 error=0x80，直到 `reboot` 或注入 clear）、
     `"no_response"`（该电机不出现在 data/errors，模拟掉线）、
@@ -193,7 +193,7 @@ pub enum Cmd {
    `connected=true`（缺的电机记 `no_response` 标记，不拖垮整臂）；0 个响应则 close 并等
    下个 `reconnect_sec` 周期重试（**不留旧 handle**）。
 2. 连接后刷新每电机 `Operating_Mode(11,1)`、`Torque_Enable(64,1)` 与 EEPROM
-   `Min/Max Position Limit(48,4)`；之后这些状态由 armd 对 11/64/48/50 写入的跟踪维护
+   `Max/Min Position Limit(48/52,4B)`；之后这些状态由 armd 对 11/64/48/52 写入的跟踪维护
    （teleop 启动会把从臂切 POSITION(3)、可能修复 EEPROM 限位，必须跟踪）。只有仍未知的电机
    才每秒重试一次，避免每秒额外 3 次 sync_read 占用总线。
 3. 轮询窗口：`poll_addr` 未显式配置且 `stall_protection=true` 时用 `(128, 8)` 同时取
@@ -357,3 +357,102 @@ pub enum Cmd {
 | 真机验收 | 40 次 `arm.reconnect`/2 臂：每设备恒 1 个 fd、无 busy、订阅不断；真机 `arm.reboot` 单机+广播全 6 电机成功，从臂 motor 3 连续 reboot 20 次全部成功且 fd 恒 1；`arm.clear_error` 硬件错误状态全 0；`arm.sim.inject` 对真机返回 `not_sim` |
 | 性能回归 | 与 v0.1.0 同环境 A/B：poll ≈59.0 vs 59.6 Hz（宿主机内存压力导致 OS 定时器退化，两版同受影响）；`read_us` +200~350µs（每电机多读 4B velocity，占周期 12%）；写 RPC p50 11.9/15.5ms vs 13.9/17.5ms（未退化） |
 | 未执行 | 物理拔插 USB 与物理堵转（设备侧已恢复、无人值守不做机械实验）；用 20 次真机 servo Reboot + 40 次 reconnect + sim `transport_error` + `Link` 单测覆盖同一失效路径 |
+
+## 9. v0.3.0 硬件保护层（2026-11-23）
+
+> 背景：v0.2.0 的堵转保护解决"上层持续顶限位"场景；但对照开源实现（见
+> [`docs/SAFETY-RESEARCH.md`](SAFETY-RESEARCH.md)）后补了**硬件/固件层**的保护：
+> 舵机自身 Shutdown、Bus Watchdog、温度/电压/负载、输出力矩上限、错误位语义纠错。
+> 目标仍是"最后一道防线"：即使上层写错、daemon 卡住或进程崩溃，也不把舵机顶坏/烧坏。
+
+### 9.1 状态包 ERROR 语义纠错（重要）
+
+Protocol 2.0 状态包 `ERROR` 字段：**bit7 = Alert（有 latched 硬件错误）**；bit6~0 是
+**指令错误码**（0x01 Result Fail / 0x02 Instruction / 0x03 CRC / 0x04 Data Range /
+0x05 Data Length / 0x06 Data Limit / 0x07 Access），**不是硬件错误位**。
+旧实现把低 4 位当硬件位，会把 Data Limit/Range 这类"写入被拒"误判成过热/编码器错误并
+torque OFF（对靠重力保持的关节等于直接掉臂）。v0.3.0：
+
+- `safety::status_error_names/message`（状态包，bit7=alert + 指令错误码）；
+- `safety::hardware_status_names/message`（Hardware_Error_Status(70) 的真正硬件位）；
+- 只有 alert 才走硬件保护：先读 70 拿原因 → `motor_errors[id] = {code:0x80, hardware_bits, names:[overload…]}` → 按配置 torque OFF；
+- 纯指令错误只记日志/返回错误（`IoError::Protocol`），不标记硬件错误、不 torque OFF。
+
+### 9.2 硬件保护项与默认值（`ArmConfig` 新增，旧配置无需改动）
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `torque_off_on_hardware_error` | `true` | 任一电机出现 latched 硬件错误（alert）→ 该电机 torque OFF + goal 回退；屏蔽 Torque ON 直到 reboot |
+| `max_temperature_c` | `65.0` | Present Temp ≥ 该值 → 该电机 torque OFF（舵机自身 Temp Limit 70/72℃ 之前动作）；0=关 |
+| `temperature_warn_c` | `55.0` | 温度预警：≥该值发 `protection` 事件（不 torque off）；0=关 |
+| `min_voltage_v` | `{}` | 按电机的欠压阈值（V），如 `{"1":10.5,"3":4.5}`；持续 `voltage_timeout_ms` 后 torque OFF；空=关 |
+| `voltage_timeout_ms` | `1000` | 欠压持续多久触发 |
+| `stall_load_pct` | `0.0` | XL430：Present Load(%) 超过该值且 `|goal-present|>stall_tolerance` 持续 `stall_timeout_ms` → torque OFF；0=关（建议 60） |
+| `stall_current_ma` | `0` | XL330：Present Current(mA) 同上；0=关（建议 1400） |
+| `bus_watchdog_ms` | `0` | Bus Watchdog(98) 超时（20ms 取整 1..127）。armd 每次轮询/keepalive 喂指令；daemon 卡死/崩溃时舵机自动停止。建议 1000~2000，部署值 2000 |
+| `goal_max_delta` | `0` | 单次 Goal 相对 Present 最大变化（counts）；超限夹紧并告警；0=关（部署值 1600，防标定/首帧跳变） |
+| `goal_pwm` | `0` | Goal PWM(100) 上限（0..885）：位置模式下最终输出 PWM/力矩上限（XL430 无电流控制）；RAM，连接/reboot/切模式/重新使能后自动重下发；0=关（部署值：follower 800） |
+| `profile_velocity_limit` | `0` | Profile Velocity(112) 上限（0.229 rev/min）；当前值为 0（无限）或超限时写入，并夹紧客户端写入；0=关 |
+| `profile_acceleration_limit` | `0` | Profile Acceleration(108) 上限（214.577 rev/min²）；同上 |
+| `shutdown_audit` | `true` | 读取 Shutdown(63)，缺 overload/electrical shock/overheat 位时启动告警（修复用 `arm.restore_safety`） |
+
+### 9.3 运行期行为
+
+1. **连接**：读型号/固件/Operating_Mode/Torque/位置限位/温度上限/电压上限/Shutdown/Bus Watchdog/
+   Velocity Limit/Profile Velocity/Acceleration/Goal PWM/Hardware Error Status；审计 Shutdown；
+   `refresh_hardware_errors()`；写入 Goal PWM/Profile 上限；按配置武装 Bus Watchdog。
+2. **每 1s 安全刷新**：回读 Torque_Enable(64) + Bus Watchdog(98)；发现舵机自己把 torque 清 0
+   （Shutdown）→ 记 `servo_shutdown` protection；98==0xFF → 先 torque off、写 0 清错、goal 回退、
+   记 `bus_watchdog` protection、重新武装。
+3. **健康轮询（1s）**：144 电压/温度 + 126 电流或负载；执行过温/过温预警/欠压/负载-电流过载判定。
+4. **写保护**：Goal 依次经过 Operating_Mode 软限位 → `goal_max_delta` → 下发；Torque ON 遇到
+   latched 硬件错误直接拒绝并提示 reboot；profile/goal pwm 客户端写入受上限夹紧。
+5. **Reboot**：等待期间每 200ms 发 keepalive（防其它 torque ON 电机被 Bus Watchdog 误停）；
+   reboot 成功后清标记、重新读安全寄存器、重下发 Goal PWM/Profile 上限、重新武装 Bus Watchdog。
+6. **`arm.restore_safety`**：确保 torque OFF → 按型号写回 Shutdown（XL430=0x34 / XL330=0x35）→
+   若 Temperature Limit 高于官方默认（72/70）或 Velocity Limit 高于默认（265/1620/445）则恢复默认。
+7. **`arm.estop`**：对全部/指定电机 torque OFF + 清目标 + 清堵转标记，发 `estop` 事件；需上层显式重新使能。
+
+### 9.4 状态/事件增量
+
+```jsonc
+// state 新增
+"health": {"3": {"voltage": 5.2, "temp": 26, "current_ma": 120}},   // XL330: current_ma；XL430: load_pct
+"protections": {"3": {"motor":3, "reason":"overload", "action":"torque_off",
+                      "torque_off":true, "value":{...}, "ts":...}},
+"shutdown": {"1": 52},          // Shutdown(63) 掩码
+"bus_watchdog": {"1": 100},     // 0=关；1..127=启用；255=看门狗错误
+"motor_errors": {"3": {"code":128, "hardware_bits":32, "names":["overload"], ...}},
+"safety": { ...v0.2 字段..., "torque_off_on_hardware_error":true, "max_temperature_c":65.0,
+            "temperature_warn_c":55.0, "bus_watchdog_ms":2000, "goal_max_delta":1600,
+            "goal_pwm":800, "profile_velocity_limit":300, "profile_acceleration_limit":100,
+            "stall_load_pct":60.0, "stall_current_ma":1400, "voltage_protection":true }
+// 新事件
+{"event":"protection","arm":"...","motor":3,"reason":"overheat|undervoltage|overload|hardware_error|
+ bus_watchdog|servo_shutdown|temperature_warn|goal_delta","action":"torque_off|warn",
+ "torque_off":true,"value":{...},"ts":...}
+{"event":"estop","arm":"...","motors":[1,2,3,4,5,6],"ts":...}
+```
+
+### 9.5 RPC 增量
+
+| 方法 | params | 返回 | 说明 |
+|---|---|---|---|
+| `arm.estop` | `arm, motors?` | `{ok, motors[], torque{id:bool}}` | torque OFF + 清目标，需显式重新使能 |
+| `arm.restore_safety` | `arm, motors?` | `{ok, motors{id:{model,model_name,shutdown:{old,new,ok},temperature_limit?,velocity_limit?,ok}}, warnings[]}` | 恢复 Shutdown/温度上限/速度上限到官方默认（EEPROM，要求 torque OFF） |
+| `arm.sim.inject` | 新增 kind：`overheat`/`overload`/`undervoltage`/`bus_watchdog`/`servo_shutdown` | — | 仅 sim 臂，用于无硬件验收 |
+
+`IoError::Protocol`（状态包指令错误）在 RPC 层仍映射 `serial_error`，但不会触发硬件保护。
+
+### 9.6 验收（sim，CI 覆盖）
+
+- `hardware_error`（HW overload）→ `motor_errors[].hardware_bits=32`、torque off、connected、reboot 清除；
+- `overheat`（>max_temperature_c）→ protection overheat + torque off；温度 55~65 只产生 temperature_warn；
+- `undervoltage`（低于 min_voltage_v 持续电压超时）→ protection undervoltage + torque off；
+- `overload`（load 80% + goal 偏差 + 排除 stall 的电机）→ protection overload + torque off；
+- `bus_watchdog` → protection bus_watchdog、torque off、98 清错并重新武装为配置值；
+- `estop` → 全臂 torque false + estop 事件；
+- `restore_safety` → Shutdown 0→52、Temperature Limit 100→72、Velocity Limit 2000→265；
+- `goal_pwm/profile_*` 连接时生效、reboot 后重下发、客户端写入被夹紧；
+- 真机：连接后读 98=部署值、Shutdown 掩码正确（`arm.restore_safety` 修复 leader 的 0→53）、
+  follower EEPROM 位置限位 min 从地址 52 正确读取（v0.2.0 的 50 是 bug）。

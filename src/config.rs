@@ -44,6 +44,15 @@ fn default_soft_limit_mode() -> String {
 fn default_soft_limit_margin() -> i64 {
     10
 }
+fn default_max_temperature() -> f64 {
+    65.0
+}
+fn default_voltage_timeout() -> u64 {
+    1000
+}
+fn default_temperature_warn() -> f64 {
+    55.0
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Config {
@@ -151,6 +160,54 @@ pub struct ArmConfig {
     /// 软限位内侧余量（counts）
     #[serde(default = "default_soft_limit_margin")]
     pub soft_limit_margin: i64,
+
+    // ---------------------------------------------------------------- 硬件保护（v0.3.0）
+    /// 检测到舵机硬件错误（latched error / overload / overheat / 编码器等）时，
+    /// 立即对该电机 torque OFF（舵机自身 Shutdown 可能已清 torque，这里是显式兜底）
+    #[serde(default = "default_true")]
+    pub torque_off_on_hardware_error: bool,
+    /// 主动过温保护：Present_Temperature ≥ 该值（℃）时对该电机 torque OFF；0 = 关闭
+    #[serde(default = "default_max_temperature")]
+    pub max_temperature_c: f64,
+    /// 按电机的欠压保护阈值（V，例如 {"1": 10.5, "3": 4.5}）；空 = 关闭
+    #[serde(default)]
+    pub min_voltage_v: std::collections::BTreeMap<u8, f64>,
+    /// 电压低于阈值需持续多久才触发欠压保护（毫秒）
+    #[serde(default = "default_voltage_timeout")]
+    pub voltage_timeout_ms: u64,
+    /// Dynamixel Bus Watchdog(98)：armd 超过该时间没发任何指令包时舵机自动停止；
+    /// 0 = 关闭（建议 1000~2000；单位 ms，会按 20ms 取整到 1..127）
+    #[serde(default)]
+    pub bus_watchdog_ms: u64,
+    /// 单次 Goal_Position 写入相对当前 Present 的最大变化量（counts），超过则夹紧并告警；
+    /// 0 = 关闭。用于防止上层 bug/标定错误导致目标突变、机械臂猛冲。
+    #[serde(default)]
+    pub goal_max_delta: i64,
+    /// 连接时审计 Shutdown(63) 掩码（缺 overload/electrical shock/overheat 位则告警）
+    #[serde(default = "default_true")]
+    pub shutdown_audit: bool,
+    /// Goal PWM(100) 上限（0..885；位置模式下这是对最终输出力矩/冲击的硬件级限制；0 = 不限制）。
+    /// 连接/重启/切换模式后自动重新写入（RAM 寄存器，不改 EEPROM）。
+    #[serde(default)]
+    pub goal_pwm: i64,
+    /// Profile Velocity(112) 上限（0.229 rev/min；0 = 不限制）。仅在当前值为 0（无限速度）
+    /// 或超过上限时写入，防止客户端没设速度时全速猛冲。
+    #[serde(default)]
+    pub profile_velocity_limit: i64,
+    /// Profile Acceleration(108) 上限（214.577 rev/min²；0 = 不限制）
+    #[serde(default)]
+    pub profile_acceleration_limit: i64,
+    /// 负载维度过载保护：Present Load（XL430，%）超过该值且目标偏差 > stall_tolerance
+    /// 持续 stall_timeout_ms → torque OFF；0 = 关闭。建议 50~70。
+    #[serde(default)]
+    pub stall_load_pct: f64,
+    /// 电流维度过载保护：Present Current（XL330，mA）超过该值且目标偏差 > stall_tolerance
+    /// 持续 stall_timeout_ms → torque OFF；0 = 关闭。建议 1000~1400。
+    #[serde(default)]
+    pub stall_current_ma: i64,
+    /// 温度预警阈值（℃）：超过先发 protection 警告事件（不 torque off）；0 = 关闭
+    #[serde(default = "default_temperature_warn")]
+    pub temperature_warn_c: f64,
 }
 
 impl ArmConfig {
@@ -222,6 +279,19 @@ mod tests {
             soft_limits: true,
             soft_limit_mode: "clamp".into(),
             soft_limit_margin: 10,
+            torque_off_on_hardware_error: true,
+            max_temperature_c: 65.0,
+            min_voltage_v: Default::default(),
+            voltage_timeout_ms: 1000,
+            bus_watchdog_ms: 0,
+            goal_max_delta: 0,
+            shutdown_audit: true,
+            goal_pwm: 0,
+            profile_velocity_limit: 0,
+            profile_acceleration_limit: 0,
+            stall_load_pct: 0.0,
+            stall_current_ma: 0,
+            temperature_warn_c: 55.0,
         }
     }
 
@@ -266,5 +336,35 @@ mod tests {
         assert!(a.soft_limits);
         assert_eq!(a.soft_limit_mode, "clamp");
         assert_eq!(a.soft_limit_margin, 10);
+        // v0.3.0 硬件保护默认值
+        assert!(a.torque_off_on_hardware_error);
+        assert!((a.max_temperature_c - 65.0).abs() < f64::EPSILON);
+        assert!(a.min_voltage_v.is_empty());
+        assert_eq!(a.voltage_timeout_ms, 1000);
+        assert_eq!(a.bus_watchdog_ms, 0);
+        assert_eq!(a.goal_max_delta, 0);
+        assert!(a.shutdown_audit);
+        assert_eq!(a.goal_pwm, 0);
+        assert_eq!(a.profile_velocity_limit, 0);
+        assert_eq!(a.profile_acceleration_limit, 0);
+        assert!((a.temperature_warn_c - 55.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn config_parses_protection_fields() {
+        let text = r#"{"arms":[{"id":"a","torque_off_on_hardware_error":false,
+            "max_temperature_c":60.5,"min_voltage_v":{"1":10.5,"3":4.5},
+            "voltage_timeout_ms":500,"bus_watchdog_ms":2000,"goal_max_delta":1200,
+            "shutdown_audit":false}]}"#;
+        let cfg: Config = serde_json::from_str(text).unwrap();
+        let a = &cfg.arms[0];
+        assert!(!a.torque_off_on_hardware_error);
+        assert!((a.max_temperature_c - 60.5).abs() < f64::EPSILON);
+        assert_eq!(a.min_voltage_v.get(&1), Some(&10.5));
+        assert_eq!(a.min_voltage_v.get(&3), Some(&4.5));
+        assert_eq!(a.voltage_timeout_ms, 500);
+        assert_eq!(a.bus_watchdog_ms, 2000);
+        assert_eq!(a.goal_max_delta, 1200);
+        assert!(!a.shutdown_audit);
     }
 }

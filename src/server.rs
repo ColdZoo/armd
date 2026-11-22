@@ -449,9 +449,8 @@ impl Daemon {
                     "seq": st.seq,
                     "ts": st.ts_ms,
                     "connected": st.connected,
-                    "health": st.health.iter().map(|(id, (v, t))| {
-                        (id.to_string(), json!({"voltage": v, "temp": t}))
-                    }).collect::<serde_json::Map<String, Value>>(),
+                    "health": st.health.iter().map(|(id, h)| (id.to_string(), h.to_json()))
+                        .collect::<serde_json::Map<String, Value>>(),
                 }))
             }
             "arm.read" => {
@@ -559,18 +558,39 @@ impl Daemon {
                 let kind = str_param(params, "kind")?;
                 if !matches!(
                     kind.as_str(),
-                    "stall" | "hardware_error" | "no_response" | "transport_error" | "clear"
+                    "stall"
+                        | "hardware_error"
+                        | "no_response"
+                        | "transport_error"
+                        | "overheat"
+                        | "overload"
+                        | "undervoltage"
+                        | "bus_watchdog"
+                        | "servo_shutdown"
+                        | "clear"
                 ) {
                     return Err(RpcError::new(
                         "bad_request",
                         format!(
-                            "kind 必须是 stall/hardware_error/no_response/transport_error/clear，收到 '{kind}'"
+                            "kind 必须是 stall/hardware_error/no_response/transport_error/overheat/overload/undervoltage/bus_watchdog/servo_shutdown/clear，收到 '{kind}'"
                         ),
                     ));
                 }
                 let enable = params.get("enable").and_then(|v| v.as_bool()).unwrap_or(true);
                 let ids = optional_motors(params).unwrap_or_else(|| arm.cfg.motors.clone());
                 call_arm(&arm, Cmd::SimInject { kind, ids, enable }, true, 1000)
+            }
+            "arm.estop" => {
+                // E-stop：对该臂（或指定电机）立即 torque OFF + 清目标；需上层显式重新使能
+                let arm = self.arm(&str_param(params, "arm")?)?;
+                let ids = optional_motors(params).unwrap_or_else(|| arm.cfg.motors.clone());
+                call_arm(&arm, Cmd::EStop { ids }, true, 1000)
+            }
+            "arm.restore_safety" => {
+                // 把 Shutdown(63) 恢复为官方默认保护掩码（XL430=52 / XL330=53；写 EEPROM）
+                let arm = self.arm(&str_param(params, "arm")?)?;
+                let ids = optional_motors(params).unwrap_or_else(|| arm.cfg.motors.clone());
+                call_arm(&arm, Cmd::RestoreSafety { ids }, true, 3000)
             }
             "arm.ping" => {
                 let arm = self.arm(&str_param(params, "arm")?)?;
@@ -661,6 +681,8 @@ impl Daemon {
             let motor_errors =
                 state_json.get("motor_errors").cloned().unwrap_or_else(|| json!({}));
             let stalls = state_json.get("stalls").cloned().unwrap_or_else(|| json!({}));
+            let protections =
+                state_json.get("protections").cloned().unwrap_or_else(|| json!({}));
             out.push(json!({
                 "id": id,
                 "label": arm.cfg.label,
@@ -674,6 +696,7 @@ impl Daemon {
                 "profile_saved_at": st.profile_saved_at,
                 "motor_errors": motor_errors,
                 "stalls": stalls,
+                "protections": protections,
                 "stats": arm.stats.to_json(),
             }));
         }

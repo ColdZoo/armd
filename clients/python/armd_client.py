@@ -14,10 +14,18 @@
     c.reboot(arm, motors=[3])               # Dynamixel Reboot(0x08)，清 latched 硬件错误
     c.clear_error(arm)                      # 清 armd 侧 error/stall 标记（读 Hardware_Error_Status）
     c.torque_off(arm, motors=[3])           # 便捷 torque OFF（等价 arm.torque enable=false）
-    c.sim_inject(arm, "stall", motors=[3])  # 仅 sim 臂：stall/hardware_error/no_response/clear
-    c.safety(arm)                           # -> {"stalls","motor_errors","torque","limits"}
+    c.sim_inject(arm, "stall", motors=[3])  # 仅 sim 臂：故障注入，kind 见方法 docstring
+    c.safety(arm)                           # -> 安全层状态便捷视图（见 v0.3.0）
     c.stalled(arm) / c.stalled(arm, 3)      # 是否（该电机）处于 stall 状态
     这些方法在旧版 armd（0.1.0）上会返回 ArmdError("unknown_method")；safety() 对缺失字段退化为 {}。
+
+硬件保护层（v0.3.0）：
+    c.estop(arm) / c.estop(arm, motors=[3])   # E-stop：torque OFF + 清目标，发 estop 事件
+    c.restore_safety(arm)                     # 恢复 Shutdown/温度/速度上限到官方默认（EEPROM）
+    c.protections(arm)                        # -> state.protections（按电机最近一次保护事件）
+    c.safety(arm)                             # 还包含 protections / shutdown / bus_watchdog
+    # state.motor_errors 项新增 hardware_bits（Hardware_Error_Status(70) 位）与
+    # names（如 "overload"）；订阅可收到 event="protection"/"estop" 推送。
 
 自动重连（默认开启）：
     c = ArmdClient("/tmp/armd.sock", auto_reconnect=True, reconnect_interval=1.0,
@@ -519,7 +527,7 @@ class ArmdClient:
     def stats(self, arm: str) -> dict:
         return self.request("arm.stats", arm=arm)
 
-    # ------------------------------------------------------------ 安全层 API（v0.2.0）
+    # ------------------------------------------------------------ 安全层 API（v0.2.0 / v0.3.0）
     @staticmethod
     def _motors(motors: Optional[Iterable[int]]) -> Optional[List[int]]:
         return None if motors is None else [int(m) for m in motors]
@@ -554,11 +562,53 @@ class ArmdClient:
             params["motors"] = m
         return self.request("arm.torque_off", **params)
 
+    def estop(self, arm: str, motors: Optional[Iterable[int]] = None) -> dict:
+        """E-stop（v0.3.0）：对该臂（或指定电机）立即 torque OFF + 清目标/堵转标记。
+
+        返回 {ok, motors:[id], torque:{id:false}}；同时向订阅推送 event="estop"。
+        需上层显式重新使能扭矩（torque(arm, True, ...)）才会恢复运动。
+        """
+        params: dict = {"arm": arm}
+        m = self._motors(motors)
+        if m is not None:
+            params["motors"] = m
+        return self.request("arm.estop", timeout=3.0, **params)
+
+    def restore_safety(self, arm: str, motors: Optional[Iterable[int]] = None) -> dict:
+        """恢复硬件安全配置（v0.3.0）：Shutdown(63) 掩码 + 温度上限 + 速度上限 → 官方默认。
+
+        写 EEPROM，要求 torque OFF（内部会先强制 torque OFF）。默认全部电机。
+
+        返回 {ok, motors: {id: {model, model_name,
+                                shutdown: {old, new, ok},
+                                temperature_limit?: {old, new, ok},
+                                velocity_limit?: {old, new, ok},
+                                ok}}, warnings}；服务端等待最长 3s。
+        """
+        params: dict = {"arm": arm}
+        m = self._motors(motors)
+        if m is not None:
+            params["motors"] = m
+        return self.request("arm.restore_safety", timeout=6.0, **params)
+
     def sim_inject(self, arm: str, kind: str, motors: Optional[Iterable[int]] = None,
                    enable: bool = True) -> dict:
         """仿真故障注入（仅 sim 臂，否则 ArmdError("not_sim")）。
 
-        kind: "stall" / "hardware_error" / "no_response" / "clear"。
+        kind:
+          "stall"          堵转（position 冻结、velocity=0）
+          "hardware_error" 硬件错误位（latched，用 reboot() 清除）
+          "no_response"    电机不响应（不出现在 data/errors）
+          "transport_error" 整条总线传输错误（模拟 USB 掉线）
+          "overheat"       过温（≥ max_temperature_c 触发保护；≥ temperature_warn_c 预警）
+          "overload"       负载/电流过载（配合 stall_load_pct / stall_current_ma）
+          "undervoltage"   欠压（配合 min_voltage_v）
+          "bus_watchdog"   Bus Watchdog 错误
+          "servo_shutdown" 舵机 Shutdown（固件把 torque 清 0）
+          "clear"          清除全部注入
+
+        overload/undervoltage/bus_watchdog/servo_shutdown/overheat 是 v0.3.0 新增；
+        对旧 daemon 会得到 ArmdError("bad_request")，完全没有该 RPC 时是 "unknown_method"。
         """
         params: dict = {"arm": arm, "kind": kind, "enable": bool(enable)}
         m = self._motors(motors)
@@ -569,8 +619,14 @@ class ArmdClient:
     def safety(self, arm: str) -> dict:
         """安全层状态便捷视图（数据来自 arm.state；旧版 daemon 缺失字段时为 {}）。
 
-        返回 {"stalls": {id: {...}}, "motor_errors": {id: {...}},
-              "torque": {id: bool}, "limits": {id: {"min","max"}}}
+        返回：
+          "stalls": {id: {...}}         堵转事件
+          "motor_errors": {id: {...}}   按电机故障（v0.3.0 含 hardware_bits/names）
+          "torque": {id: bool}          已知的 Torque_Enable
+          "limits": {id: {"min","max"}} EEPROM 位置限位
+          "protections": {id: {...}}    v0.3.0 硬件保护事件（最近一次/电机）
+          "shutdown": {id: u8}          v0.3.0 Shutdown(63) 掩码
+          "bus_watchdog": {id: u8}      v0.3.0 Bus Watchdog(98)：0=关 1..127=启用 255=错误
         """
         st = self.state(arm) or {}
         return {
@@ -578,7 +634,25 @@ class ArmdClient:
             "motor_errors": st.get("motor_errors") or {},
             "torque": st.get("torque") or {},
             "limits": st.get("limits") or {},
+            "protections": st.get("protections") or {},
+            "shutdown": st.get("shutdown") or {},
+            "bus_watchdog": st.get("bus_watchdog") or {},
         }
+
+    def protections(self, arm: str) -> dict:
+        """当前按电机保留的硬件保护事件（state.protections；旧版 daemon 为 {}）。
+
+        每项 {motor, reason, action, torque_off, value, ts}；reason 如
+        "overheat"/"temperature_warn"/"undervoltage"/"overload"/"hardware_error"/
+        "bus_watchdog"/"servo_shutdown"/"goal_delta"。
+        """
+        st = self.state(arm) or {}
+        return st.get("protections") or {}
+
+    def health(self, arm: str) -> dict:
+        """最新电压/温度/电流或负载（state.health；v0.3.0 每 1s 健康轮询，旧版为 {}）。"""
+        st = self.state(arm) or {}
+        return st.get("health") or {}
 
     def stalled(self, arm: str, motor: Optional[int] = None) -> bool:
         """是否存在 stall 标记；给定 motor 时只判断该电机（0.2.0 之前恒为 False）。"""
@@ -787,12 +861,19 @@ def _main() -> None:
     p.add_argument("arm"); p.add_argument("--motors", default=None, help="逗号分隔电机 id，如 3,4")
     p = sub.add_parser("torque-off", help="按电机 torque OFF")
     p.add_argument("arm"); p.add_argument("--motors", default=None, help="逗号分隔电机 id，如 3,4")
-    p = sub.add_parser("safety", help="查看 stalls/motor_errors/torque/limits")
+    p = sub.add_parser("safety", help="查看 stalls/motor_errors/torque/limits/protections/shutdown/bus_watchdog")
     p.add_argument("arm")
     p = sub.add_parser("sim-inject", help="仿真故障注入（仅 sim 臂）")
-    p.add_argument("arm"); p.add_argument("kind", help="stall/hardware_error/no_response/clear")
+    p.add_argument("arm"); p.add_argument("kind", help="stall/hardware_error/no_response/transport_error/overheat/overload/undervoltage/bus_watchdog/servo_shutdown/clear")
     p.add_argument("--motors", default=None, help="逗号分隔电机 id，如 3,4")
     p.add_argument("--disable", action="store_true", help="enable=false（清除注入）")
+    # 硬件保护层（v0.3.0）
+    p = sub.add_parser("estop", help="E-stop：torque OFF + 清目标（需显式重新使能）")
+    p.add_argument("arm"); p.add_argument("--motors", default=None, help="逗号分隔电机 id，如 3,4")
+    p = sub.add_parser("restore-safety", help="恢复 Shutdown/温度/速度上限到官方默认（EEPROM）")
+    p.add_argument("arm"); p.add_argument("--motors", default=None, help="逗号分隔电机 id，如 3,4")
+    p = sub.add_parser("protections", help="查看硬件保护事件（state.protections）")
+    p.add_argument("arm"); p.add_argument("--health", action="store_true", help="同时输出 state.health")
     args = ap.parse_args()
     c = ArmdClient(args.socket, token=args.token)
     try:
@@ -836,6 +917,16 @@ def _main() -> None:
         elif args.cmd == "sim-inject":
             print(json.dumps(c.sim_inject(args.arm, args.kind, _parse_motors(args.motors),
                                           enable=not args.disable), ensure_ascii=False, indent=2))
+        elif args.cmd == "estop":
+            print(json.dumps(c.estop(args.arm, _parse_motors(args.motors)), ensure_ascii=False, indent=2))
+        elif args.cmd == "restore-safety":
+            print(json.dumps(c.restore_safety(args.arm, _parse_motors(args.motors)),
+                             ensure_ascii=False, indent=2))
+        elif args.cmd == "protections":
+            out: Any = c.protections(args.arm)
+            if args.health:
+                out = {"protections": out, "health": c.health(args.arm)}
+            print(json.dumps(out, ensure_ascii=False, indent=2))
         elif args.cmd == "watch":
             stop = threading.Event()
             def on_frame(f):

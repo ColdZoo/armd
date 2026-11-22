@@ -17,19 +17,94 @@ pub const INST_REBOOT: u8 = 0x08;
 pub const INST_SYNC_READ: u8 = 0x82;
 pub const INST_SYNC_WRITE: u8 = 0x83;
 
-// 常用控制表地址（X 系列 / XL330 / XL430 通用）
+// 常用控制表地址（X 系列 / XL330 / XL430 通用；以 ROBOTIS e-Manual 为准）
+pub const ADDR_MODEL_NUMBER: u16 = 0;
+pub const ADDR_FIRMWARE_VERSION: u16 = 6;
 pub const ADDR_DRIVE_MODE: u16 = 10;
 pub const ADDR_OPERATING_MODE: u16 = 11;
 pub const ADDR_HOMING_OFFSET: u16 = 20;
-pub const ADDR_MAX_POSITION_LIMIT: u16 = 48; // EEPROM, 2B
-pub const ADDR_MIN_POSITION_LIMIT: u16 = 50; // EEPROM, 2B
+pub const ADDR_TEMPERATURE_LIMIT: u16 = 31; // EEPROM, 1B, ℃
+pub const ADDR_MAX_VOLTAGE_LIMIT: u16 = 32; // EEPROM, 2B, 0.1V
+pub const ADDR_MIN_VOLTAGE_LIMIT: u16 = 34; // EEPROM, 2B, 0.1V
+pub const ADDR_PWM_LIMIT: u16 = 36; // EEPROM, 2B
+pub const ADDR_CURRENT_LIMIT: u16 = 38; // EEPROM, 2B, mA（仅 XL330 系列支持）
+pub const ADDR_VELOCITY_LIMIT: u16 = 44; // EEPROM, 4B
+pub const ADDR_MAX_POSITION_LIMIT: u16 = 48; // EEPROM, 4B（单圈 0..4095）
+pub const ADDR_MIN_POSITION_LIMIT: u16 = 52; // EEPROM, 4B（旧代码误写 50，X 系列是 52）
+pub const ADDR_SHUTDOWN: u16 = 63; // EEPROM, 1B：哪些错误触发 torque OFF（REBOOT 才能恢复）
 pub const ADDR_TORQUE_ENABLE: u16 = 64;
 pub const ADDR_HARDWARE_ERROR_STATUS: u16 = 70;
+pub const ADDR_BUS_WATCHDOG: u16 = 98; // RAM, 1B：20ms 单位；0=关闭/清错；1..127=启用；0xFF=看门狗错误
+pub const ADDR_GOAL_PWM: u16 = 100; // RAM, 2B：位置模式下作为最终输出 PWM 限制（0 = 不限制）
 pub const ADDR_GOAL_POSITION: u16 = 116;
+pub const ADDR_PROFILE_ACCELERATION: u16 = 108; // RAM, 4B；0 = 无限加速度（危险默认）
+pub const ADDR_PROFILE_VELOCITY: u16 = 112; // RAM, 4B；0 = 无限速度
+pub const ADDR_PRESENT_PWM: u16 = 124;
+/// XL330：Present Current(126, 2B, mA)；XL430：Present Load(126, 2B, 0.1%)
+pub const ADDR_PRESENT_LOAD_OR_CURRENT: u16 = 126;
 pub const ADDR_PRESENT_VELOCITY: u16 = 128;
 pub const ADDR_PRESENT_POSITION: u16 = 132;
 pub const ADDR_PRESENT_INPUT_VOLTAGE: u16 = 144;
 pub const ADDR_PRESENT_TEMPERATURE: u16 = 146;
+
+// 型号（Model Number, 地址 0）
+pub const MODEL_XL430_W250: u16 = 1060;
+pub const MODEL_XL330_M077: u16 = 1190;
+pub const MODEL_XL330_M288: u16 = 1200;
+
+/// Shutdown(63) 的错误位：这些位意味着对应硬件错误会清 torque 并 lock 到 REBOOT。
+pub const SHUTDOWN_BIT_INPUT_VOLTAGE: u8 = 0x01;
+pub const SHUTDOWN_BIT_OVERHEATING: u8 = 0x04;
+pub const SHUTDOWN_BIT_ELECTRICAL_SHOCK: u8 = 0x10;
+pub const SHUTDOWN_BIT_OVERLOAD: u8 = 0x20;
+/// 硬件损坏风险最高的必须位（缺任何一个都应在审计里告警）
+pub const SHUTDOWN_REQUIRED_MASK: u8 = SHUTDOWN_BIT_OVERLOAD | SHUTDOWN_BIT_ELECTRICAL_SHOCK | SHUTDOWN_BIT_OVERHEATING;
+
+/// 官方默认 Shutdown 值：XL430=52(0x34)，XL330=53(0x35，多一个输入电压保护)。
+pub fn default_shutdown_mask(model: u16) -> u8 {
+    if is_xl330(model) { 0x35 } else { 0x34 }
+}
+
+pub fn is_xl330(model: u16) -> bool {
+    matches!(model, MODEL_XL330_M077 | MODEL_XL330_M288 | 1210 /* XL330-M181 */ | 1220 /* XL330-M288 变体 */)
+}
+
+pub fn model_name(model: u16) -> &'static str {
+    match model {
+        MODEL_XL430_W250 => "XL430-W250",
+        MODEL_XL330_M077 => "XL330-M077",
+        MODEL_XL330_M288 => "XL330-M288",
+        1210 => "XL330-M181",
+        _ => "unknown",
+    }
+}
+
+/// 官方默认 Temperature Limit(31)：XL430=72℃，XL330=70℃。恢复安全配置时不允许把阈值调高。
+pub fn default_temperature_limit(model: u16) -> i64 {
+    if is_xl330(model) { 70 } else { 72 }
+}
+
+/// 官方默认 Velocity Limit(44)（0.229 rev/min 单位）。
+pub fn default_velocity_limit(model: u16) -> i64 {
+    match model {
+        MODEL_XL430_W250 => 265,
+        MODEL_XL330_M077 => 1620,
+        MODEL_XL330_M288 => 445,
+        _ => 445,
+    }
+}
+
+/// PWM Limit(36) 的官方最大值（所有 X 系列）。
+pub const PWM_LIMIT_MAX: i64 = 885;
+
+/// 把毫秒换算成 Bus Watchdog(98) 的寄存器值（20ms 单位，1..127）；0 表示关闭。
+pub fn bus_watchdog_value(ms: u64) -> Option<u8> {
+    if ms == 0 {
+        return None;
+    }
+    let units = ((ms + 10) / 20).clamp(1, 127) as u8;
+    Some(units)
+}
 
 const fn crc_table() -> [u16; 256] {
     let mut table = [0u16; 256];
@@ -160,14 +235,12 @@ pub fn velocity_position(data: &[u8]) -> Option<(i64, i64)> {
     Some((le_int(&data[0..4]), le_int(&data[4..8])))
 }
 
-/// EEPROM Min/Max Position Limit 窗口 `addr=48, len=4`：先 Max(2B) 后 Min(2B)。
-pub fn position_limits(data: &[u8]) -> Option<(i64, i64)> {
+/// 单个 EEPROM Position Limit 的 4 字节值（Max=48，Min=52；X 系列是 4B 而不是 2B）。
+pub fn position_limit(data: &[u8]) -> Option<i64> {
     if data.len() < 4 {
         return None;
     }
-    let max = le_int(&data[0..2]);
-    let min = le_int(&data[2..4]);
-    Some((min, max))
+    Some(le_int(&data[0..4]))
 }
 
 /// 有符号小端编码（长度 1/2/4 字节）。
@@ -287,12 +360,37 @@ mod tests {
     }
 
     #[test]
-    fn position_limit_window() {
-        // Max=3309, Min=1607（真机从臂肘部的 EEPROM 限位示例）
-        let mut data = le_bytes(3309, 2);
-        data.extend_from_slice(&le_bytes(1607, 2));
-        assert_eq!(position_limits(&data), Some((1607, 3309)));
-        assert_eq!(position_limits(&data[..3]), None);
+    fn position_limit_4byte_values() {
+        // X 系列：Max Position Limit(48,4B)、Min Position Limit(52,4B)（旧代码误当 2B+2B / 地址 50）
+        assert_eq!(position_limit(&le_bytes(3309, 4)), Some(3309));
+        assert_eq!(position_limit(&le_bytes(1607, 4)), Some(1607));
+        assert_eq!(position_limit(&le_bytes(0, 4)), Some(0));
+        assert_eq!(position_limit(&[1, 2, 3]), None);
+    }
+
+    #[test]
+    fn model_and_shutdown_defaults() {
+        assert_eq!(default_shutdown_mask(MODEL_XL430_W250), 0x34);
+        assert_eq!(default_shutdown_mask(MODEL_XL330_M077), 0x35);
+        assert_eq!(default_shutdown_mask(MODEL_XL330_M288), 0x35);
+        assert!(is_xl330(MODEL_XL330_M077) && is_xl330(MODEL_XL330_M288));
+        assert!(!is_xl330(MODEL_XL430_W250));
+        assert_eq!(model_name(MODEL_XL430_W250), "XL430-W250");
+        assert_eq!(model_name(MODEL_XL330_M288), "XL330-M288");
+        // 必须位：overload/electrical shock/overheating
+        assert_eq!(
+            default_shutdown_mask(MODEL_XL430_W250) & SHUTDOWN_REQUIRED_MASK,
+            SHUTDOWN_REQUIRED_MASK
+        );
+    }
+
+    #[test]
+    fn bus_watchdog_units() {
+        assert_eq!(bus_watchdog_value(0), None);
+        assert_eq!(bus_watchdog_value(20), Some(1));
+        assert_eq!(bus_watchdog_value(1000), Some(50));
+        assert_eq!(bus_watchdog_value(2000), Some(100));
+        assert_eq!(bus_watchdog_value(100_000), Some(127), "上限 127*20ms=2540ms");
     }
 
     #[test]

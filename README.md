@@ -24,18 +24,21 @@ Unix socket 上的 **RPC + 发布订阅**；zeropose 等程序不再直接读串
 - 之前每个客户端各自轮询：60Hz×N 个进程 = 总线负载翻倍，定时抖动也各自承担。
 - armd 里**一次轮询 → 分发给所有订阅者**，总线只被一个线程按固定节拍访问。
 
-## 安全层（v0.2.0，三道防线）
+## 安全层（v0.3.0：堵转 + 硬件保护）
 
 2026-11-22 事故：从臂肘部（motor 3）顶住机械限位持续输出力矩 → 舵机 latch `hardware error 0x80`
 → 旧版 worker 读失败/重连循环且串口 fd 未释放 → `Device or resource busy` 永久无法恢复。
-v0.2.0 修复并把保护固化为三道防线（冻结规范：[`docs/SAFETY-DESIGN.md`](docs/SAFETY-DESIGN.md)，
-事故记录：[`docs/INCIDENT-2026-11-22.md`](docs/INCIDENT-2026-11-22.md)）：
+v0.2.0 建立三道防线；v0.3.0 对照开源实现（[`docs/SAFETY-RESEARCH.md`](docs/SAFETY-RESEARCH.md)）
+补齐**硬件/固件层保护**，目标：上层写错、daemon 卡住或进程崩溃也不把舵机顶坏/烧坏。
+冻结规范：[`docs/SAFETY-DESIGN.md`](docs/SAFETY-DESIGN.md)；事故记录：
+[`docs/INCIDENT-2026-11-22.md`](docs/INCIDENT-2026-11-22.md)。
 
 | 防线 | 做什么 | 默认 |
 |---|---|---|
 | ① 堵转保护 | 每电机 `StallTracker`：`\|goal-present\|>60 && \|velocity\|<=2 && torque_on` 持续 400ms → **只对故障电机** torque OFF + goal 回退到限位内侧（`auto_torque_off`），发 `event:"stall"`，同臂其他电机不受影响 | `stall_protection=true` |
 | ② 软限位 | 写 `Goal_Position(116)` 前按 `Operating_Mode` 拦截：位置模式(3) 用 `0..4095` + EEPROM Min/Max；扩展位置模式(4，主臂) 只用 `±1,048,575` 绝对范围，不套 EEPROM 限位 | `soft_limits=true`, `soft_limit_mode="clamp"` |
 | ③ 单电机故障隔离 + fd 生命周期 | 单电机 hardware error/连续无响应只记 `motor_errors`，`connected` 保持 true；`Link` open 前先 close、读失败 3 次先释放 fd 再重连 | 无需配置 |
+| ④ 硬件/固件层保护（v0.3.0） | 状态包 bit7=Alert 时读 Hardware_Error_Status(70) 得真实原因并 torque OFF；Bus Watchdog(98) daemon 崩溃兜底；Shutdown(63) 审计 + `arm.restore_safety`；过温(55℃ 预警/65℃ off)、欠压(按电机阈值)、负载/电流过载；`goal_pwm`/`profile_*` 输出限幅、`goal_max_delta` 防目标突变；`arm.estop` 一键卸力 | `torque_off_on_hardware_error=true`、`max_temperature_c=65`、`bus_watchdog_ms=0`（部署 2000）、`shutdown_audit=true` |
 
 - 夹爪夹住物体时 Goal-Present 长期有偏差属正常，shipped configs 用 `stall_exclude_motors: [6]`
   把夹爪排除出堵转自动保护（事故中的 motor 3 不排除）。
@@ -43,6 +46,18 @@ v0.2.0 修复并把保护固化为三道防线（冻结规范：[`docs/SAFETY-DE
   只做 `±1,048,575` 绝对范围，**不套 EEPROM 限位**（主臂为 mode 4）。多圈关节的
   `state.joints/velocity` 可超出 `0..4095`（实测 pan 6133、roll -2889），不是坏值。
 - latched `0x80` 不会被重连清除，必须 `arm.reboot` 或物理断电；`arm.clear_error` 只清 armd 侧标记。
+- **状态包 ERROR 语义纠错**：bit7=Alert 才是硬件错误；低 7 位是指令错误码（Data Range/Length/Limit 等），
+  只返回 `serial_error`，**不** torque off、不标记硬件错误。真实原因看 `motor_errors[].hardware_bits`
+  （读寄存器 70），`names` 如 `overload`。v0.2.0 把低 4 位当硬件位的 bug 已修。
+- **硬件保护事件**：`event:"protection"`（reason=hardware_error/overheat/undervoltage/overload/
+  bus_watchdog/servo_shutdown/temperature_warn；temperature_warn 只告警）+ `event:"estop"`；
+  状态里对应 `protections` / `shutdown` / `bus_watchdog` 字段。
+- **Bus Watchdog(98)**：仅在 TorqueEnable=1 时监控，armd 每次轮询/keepalive 喂包；daemon 卡死/崩溃时
+  舵机自动停止。部署 2000ms（20ms 单位→100）。触发后自动 torque off + 清错 + goal 回退 + 重新武装。
+- **Shutdown(63) 审计**：官方默认 XL430=0x34(52)/XL330=0x35(53)；被改坏会告警，用 `arm.restore_safety`
+  恢复（同时把被调高的 Temperature Limit 72/70 与 Velocity Limit 265/1620/445 恢复默认）。
+- **EEPROM 位置限位地址**：X 系列 Max Position Limit=地址 48（4B）、Min=地址 52（4B）——
+  v0.2.0 文档的「48/4 窗口」是 bug，已修正。
 
 ## 快速开始
 
@@ -96,9 +111,22 @@ launchctl bootout gui/$(id -u)/com.armd         # 停止
       "auto_torque_off": true,
       "stall_recover_margin": 20,
       "stall_exclude_motors": [6],
+      "stall_load_pct": 60,
+      "stall_current_ma": 1400,
       "soft_limits": true,
       "soft_limit_mode": "clamp",
-      "soft_limit_margin": 10
+      "soft_limit_margin": 10,
+      "torque_off_on_hardware_error": true,
+      "max_temperature_c": 65,
+      "temperature_warn_c": 55,
+      "min_voltage_v": {"1": 10.5, "2": 10.5, "3": 4.5, "4": 4.5, "5": 4.5, "6": 4.5},
+      "voltage_timeout_ms": 1000,
+      "bus_watchdog_ms": 2000,
+      "goal_max_delta": 1600,
+      "goal_pwm": 800,
+      "profile_velocity_limit": 300,
+      "profile_acceleration_limit": 100,
+      "shutdown_audit": true
     }
   ]
 }
@@ -128,8 +156,21 @@ launchctl bootout gui/$(id -u)/com.armd         # 停止
 | `soft_limits` | true | 写 Goal_Position(116) 时做软限位（按 Operating_Mode 生效） |
 | `soft_limit_mode` | "clamp" | `clamp`（夹紧+警告）/ `reject`（返回 `soft_limit` 错误） |
 | `soft_limit_margin` | 10 | 软限位内侧余量（counts） |
+| `torque_off_on_hardware_error` | true | latched 硬件错误（状态包 alert）时自动 torque OFF + goal 回退，屏蔽 Torque ON 直到 reboot |
+| `max_temperature_c` | 65 | 主动过温保护：≥ 该值（℃）torque OFF；0=关 |
+| `temperature_warn_c` | 55 | 温度预警：≥ 该值只发 `protection` 告警，不 torque off；0=关 |
+| `min_voltage_v` | `{}` | 按电机欠压阈值（V）。本仓库部署：leader 全 4.5；follower 1/2=10.5、3–6=4.5 |
+| `voltage_timeout_ms` | 1000 | 欠压持续多久触发 torque OFF |
+| `stall_load_pct` | 0（部署 60） | XL430 Present Load(%) 过载阈值（与目标偏差联合判定） |
+| `stall_current_ma` | 0（部署 1400） | XL330 Present Current(mA) 过载阈值 |
+| `bus_watchdog_ms` | 0（部署 2000） | Bus Watchdog(98) 超时（20ms 取整 1..127；2000→100）；daemon 崩溃时舵机自动停止 |
+| `goal_max_delta` | 0（部署 1600） | 单次 Goal 相对 Present 最大变化（counts），超限夹紧+告警，防首帧/标定猛冲 |
+| `goal_pwm` | 0（部署 follower 800 / leader 0） | Goal PWM(100) 上限（0..885），位置模式输出力矩/冲击上限；RAM，连接/reboot/切模式/重新使能后重下发 |
+| `profile_velocity_limit` | 0（部署 300） | Profile Velocity(112) 上限（0.229 rev/min），客户端写 0/超限时夹紧 |
+| `profile_acceleration_limit` | 0（部署 100） | Profile Acceleration(108) 上限（214.577 rev/min²），同上 |
+| `shutdown_audit` | true | 连接时审计 Shutdown(63) 掩码，缺保护位告警；`arm.restore_safety` 修复 |
 
-## RPC 速查（v0.2.0）
+## RPC 速查（v0.3.0）
 
 NDJSON over Unix socket / TCP，完整参数/返回见 [`docs/api.json`](docs/api.json) 与 [`docs/armd.html`](docs/armd.html)。
 
@@ -137,14 +178,16 @@ NDJSON over Unix socket / TCP，完整参数/返回见 [`docs/api.json`](docs/ap
 |---|---|
 | `ping` / `info` / `hello` | 健康检查、守护进程信息、token 握手 |
 | `arm.list` | 所有臂摘要（含 `motor_errors`/`stalls` 安全层摘要） |
-| `arm.state` | 状态缓存：joints/velocity/deg/health + goals/torque/limits/motor_errors/stalls/safety |
+| `arm.state` | 状态缓存：joints/velocity/deg/health（含 current_ma/load_pct）+ goals/torque/limits/motor_errors（hardware_bits）/stalls/protections/shutdown/bus_watchdog/safety |
 | `arm.read` | 立刻 sync_read，返回 `positions` + 按电机 `errors` |
 | `arm.read_register` / `arm.write_register` / `arm.sync_write` | 任意寄存器读写；写 Goal(116) 先过软限位（`clamped`/`warnings`，reject 模式 `soft_limit`） |
 | `arm.torque` / `arm.torque_off` | 扭矩开关 / 按电机 torque OFF（应急卸力矩） |
-| `arm.reboot` | Dynamixel Reboot(0x08)，清 latched 硬件错误（如 0x80），最长 5s |
-| `arm.clear_error` | 清 armd 侧 `motor_errors`/`stalls` 标记 + 读 Hardware_Error_Status(70) |
-| `arm.sim.inject` | 仅 sim 臂故障注入：`stall`/`hardware_error`/`no_response`/`transport_error`/`clear` |
-| `arm.ping` / `arm.set_rate` / `arm.reconnect` / `arm.stats` | 单电机 ping、改轮询频率、强制重连（先关后开）、计数器（含 stalls/torque_offs/opens/closes） |
+| `arm.estop` | E-stop：全臂/指定电机 torque OFF + 清目标，发 `estop` 事件；需显式重新使能 |
+| `arm.reboot` | Dynamixel Reboot(0x08)，清 latched 硬件错误（如 0x80），最长 5s；期间 keepalive 防 Bus Watchdog 误停 |
+| `arm.restore_safety` | 恢复 Shutdown(63) 官方默认掩码（XL430=52/XL330=53）+ 被调高的温度/速度上限 |
+| `arm.clear_error` | 清 armd 侧 `motor_errors`/`stalls`/`protections` 标记 + 读 Hardware_Error_Status(70) |
+| `arm.sim.inject` | 仅 sim 臂故障注入：`stall`/`hardware_error`/`no_response`/`transport_error`/`overheat`/`overload`/`undervoltage`/`bus_watchdog`/`servo_shutdown`/`clear` |
+| `arm.ping` / `arm.set_rate` / `arm.reconnect` / `arm.stats` | 单电机 ping、改轮询频率、强制重连（先关后开）、计数器（含 stalls/torque_offs/opens/closes/protections） |
 | `arm.profile.*` / `arm.calibration.snapshot` | 标定档案读取/写入/历史/恢复/删除、采点 |
 | `sub.subscribe` / `sub.unsubscribe` / `sub.rate` | 状态流订阅/退订/改频率；事件 `state`/`arm`/`stall`/`motor_error`/`motor_recovered` |
 
@@ -169,8 +212,9 @@ python3 clients/python/armd_client.py --socket /tmp/armd.sock profile koch_v1_1:
 
 - **HTML 文档（自包含，可直接浏览器打开）**：[`docs/armd.html`](docs/armd.html) —— 架构、配置、协议、全部 RPC 方法、事件、安全层、profile、示例、排障 FAQ
 - **机器可读规范**：[`docs/api.json`](docs/api.json)（HTML 由它生成：`python3 scripts/gen-armd-doc.py`）
-- **安全层冻结规范**：[`docs/SAFETY-DESIGN.md`](docs/SAFETY-DESIGN.md)（v0.2.0 接口/行为语义的唯一事实源）
+- **安全层冻结规范**：[`docs/SAFETY-DESIGN.md`](docs/SAFETY-DESIGN.md)（接口/行为语义的唯一事实源；v0.3.0 见 §9）
 - **事故记录**：[`docs/INCIDENT-2026-11-22.md`](docs/INCIDENT-2026-11-22.md)（fd 泄漏 / 0x80 根因与时间线）
+- **安全机制调研**：[`docs/SAFETY-RESEARCH.md`](docs/SAFETY-RESEARCH.md)（lerobot/ROBOTIS/microduck 对照，v0.3.0 设计依据）
 - **本地文档站**：`armd --docs`（默认 http://127.0.0.1:8790/ ，`/api.json` 给程序读）；
   air.my 上已装 LaunchAgent `com.armd.docs`，常驻 http://127.0.0.1:8790/ ，局域网可看 `http://air.my:8790/`
 - 文档里 `…`、字段含义、错误码齐全，其他 agent 基于 `docs/api.json` + `docs/armd.html` 开发即可
@@ -228,7 +272,45 @@ python3 clients/python/armd_client.py --socket /tmp/armd.sock reboot koch_v1_1:f
 ### 单个舵机不动，其它正常
 
 v0.2.0 起单电机故障被隔离（`connected` 仍 true）：看 `arm.list[].motor_errors` /
-`arm.state.motor_errors`。`code=128` 走 `arm.reboot`；`names=["no_response"]` 检查供电/线缆/ID。
+`arm.state.motor_errors`。`code=128` 且 `hardware_bits` 非 0 是硬件错误（看原因，如 `overload`），
+用 `arm.reboot`；`names=["no_response"]` 检查供电/线缆/ID。
+
+### 状态包 Data Range / Data Limit 等错误（低 7 位）
+
+状态包 ERROR 的 **bit7 才是硬件 Alert**；低 7 位是**指令错误码**（如 0x04 data_range_error、
+0x06 data_limit_error），RPC 返回 `serial_error` 但**不会** torque off 或标记硬件错误。
+检查地址/长度/取值范围（写 EEPROM 需先 torque OFF；reject 模式越软限位返回 `soft_limit`），
+不要为指令错误 reboot。真实硬件原因看 `motor_errors[].hardware_bits`（读寄存器 70）。
+
+### Bus Watchdog 触发（state.bus_watchdog[id]=255）
+
+daemon 卡死/总线中断后舵机由 Bus Watchdog 自动停止。armd 恢复后自动 torque off → 写 98=0 清错 →
+goal 回退 → 重新武装（`event:"protection"` reason=`bus_watchdog`）。排查进程/总线健康，确认
+`bus_watchdog_ms` 不过小（建议 1000~2000，部署 2000）；重新使能后看门狗自动生效。
+
+### 过温 / 欠压 / 过载保护
+
+看 `event:"protection"` 与 `arm.state.protections[id]`（reason=overheat/undervoltage/overload，
+value 有实测 temp/voltage/load_pct/current_ma）。55~65℃ 只发 `temperature_warn`（不 torque off）；
+≥65℃、欠压持续 1s 或负载/电流超阈值才 torque off。排查散热/电源/负载后重新使能。
+
+### Shutdown(63) 掩码审计告警 / 恢复安全配置
+
+启动日志提示 Shutdown 掩码缺 overload/electrical shock/overheat 位（被改坏会失去舵机自身硬件保护）。
+用 `arm.restore_safety`（要求 torque OFF，自动先卸力）恢复：XL430=0x34(52)/XL330=0x35(53)，
+并把被调高的 Temperature Limit(72/70) 与 Velocity Limit(265/1620/445) 恢复官方默认。
+
+### 舵机自己 torque 1→0（servo_shutdown）
+
+`state.protections[id].reason=servo_shutdown`：Shutdown 掩码内的硬件错误命中，舵机自行卸力。
+按 latched 硬件错误处理（查 `motor_errors.hardware_bits` → 排除外部故障 → `arm.reboot`），
+必要时 `arm.restore_safety`，再重新使能。
+
+### E-stop 之后如何恢复
+
+`arm.estop` 后 torque=false、目标清空；E-stop 不会自动恢复（安全语义）。排除原因后给安全目标
+（会先过软限位 + `goal_max_delta`）再 `arm.torque(enable=true)`；重新使能时自动重武装 Bus Watchdog
+并重下发 Goal PWM/Profile 上限。
 完整根因、时间线与证据：[`docs/INCIDENT-2026-11-22.md`](docs/INCIDENT-2026-11-22.md)；
 接口语义：[`docs/SAFETY-DESIGN.md`](docs/SAFETY-DESIGN.md)。
 
@@ -296,6 +378,7 @@ src/config.rs     配置（含 v0.2.0 安全层字段）
 src/safety.rs     安全层纯逻辑（stall 计时/错误位命名/软限位，可单测）
 clients/python/   Python 客户端
 docs/DESIGN.md    架构、RPC 协议全文、队列与背压、安全层/fd 生命周期/软限位
-docs/SAFETY-DESIGN.md  v0.2.0 安全层冻结规范（接口/行为语义）
+docs/SAFETY-DESIGN.md  安全层冻结规范（接口/行为语义；v0.3.0 §9）
+docs/SAFETY-RESEARCH.md  开源实现安全机制调研（v0.3.0 设计依据）
 docs/INCIDENT-2026-11-22.md  2026-11-22 fd 泄漏/0x80 事故记录
 ```
