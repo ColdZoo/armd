@@ -26,9 +26,15 @@ const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 启动内置 Web 服务（同步 bind，失败只记日志、不影响 daemon 其余功能）。
 pub fn spawn(daemon: Arc<Daemon>, cfg: WebConfig) {
-    if let Err(e) = check_security(&cfg) {
-        eprintln!("[armd] Web 控制台未启动：{e}");
-        return;
+    let warning = match check_security(&cfg) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("[armd] Web 控制台未启动：{e}");
+            return;
+        }
+    };
+    if let Some(w) = warning {
+        eprintln!("[armd] WARNING(Web 安全)：{w}");
     }
     let listener = match TcpListener::bind(&cfg.listen) {
         Ok(l) => l,
@@ -39,7 +45,7 @@ pub fn spawn(daemon: Arc<Daemon>, cfg: WebConfig) {
     };
     let token_note = match cfg.token.as_deref() {
         Some(t) if !t.is_empty() => format!("token 已设置（{} 字符）", t.chars().count()),
-        _ => "无 token（仅允许 loopback）".to_string(),
+        _ => "无 token 鉴权（LAN 可直接访问）".to_string(),
     };
     eprintln!(
         "[armd] Web 控制台: http://{}/ · {} · allow_enable={} · 动作 API: POST /api/arms/<arm>/torque/off",
@@ -69,20 +75,26 @@ pub fn spawn(daemon: Arc<Daemon>, cfg: WebConfig) {
         .ok();
 }
 
-/// 安全约束：非 loopback 监听必须有非空 token。
-fn check_security(cfg: &WebConfig) -> Result<(), String> {
+/// 配置校验 + 安全提示。
+///
+/// v0.4.1 起 token 完全可选：非 loopback 监听且未配置 token 时**允许启动**（用户明确要求页面
+/// 不需要 token 验证），但会打印醒目警告——此时同 LAN 任何人都能调用 `torque/off`/E-STOP
+/// （只能释放、不能上力矩，因为 allow_enable 默认 false）。
+fn check_security(cfg: &WebConfig) -> Result<Option<String>, String> {
     if cfg.listen.trim().is_empty() {
         return Err("web.listen 为空".into());
     }
     let host = listen_host(&cfg.listen)?;
     let has_token = cfg.token.as_deref().map(|t| !t.is_empty()).unwrap_or(false);
-    if !is_loopback_host(host) && !has_token {
-        return Err(format!(
-            "web.listen={} 不是 loopback，必须设置非空 web.token（否则局域网内任何人都能释放/接管机械臂）",
+    let warning = if !is_loopback_host(host) && !has_token {
+        Some(format!(
+            "web.listen={} 不是 loopback 且未设置 web.token：同局域网内任何设备都可访问控制台并释放 torque（仅 fail-safe 方向；如需收紧请配置 web.token）",
             cfg.listen
-        ));
-    }
-    Ok(())
+        ))
+    } else {
+        None
+    };
+    Ok(warning)
 }
 
 fn listen_host(listen: &str) -> Result<&str, String> {
@@ -506,6 +518,7 @@ fn status_json(daemon: &Arc<Daemon>, cfg: &WebConfig) -> Value {
         "ts": crate::arm::now_ms(),
         "uptime_sec": daemon.uptime_secs(),
         "allow_enable": cfg.allow_enable,
+        "token_required": cfg.token.as_deref().map(|t| !t.is_empty()).unwrap_or(false),
         "listen": cfg.listen,
         "arms": arms,
     })
@@ -608,13 +621,17 @@ mod tests {
     }
 
     #[test]
-    fn security_requires_token_for_non_loopback() {
+    fn security_token_is_optional_but_warned_for_non_loopback() {
+        // v0.4.1：token 可选，非 loopback 无 token 只警告、不拒绝启动
         let mut cfg = WebConfig { listen: "0.0.0.0:8791".into(), token: None, allow_enable: false };
-        assert!(check_security(&cfg).is_err());
+        let w = check_security(&cfg).expect("应允许启动");
+        assert!(w.is_some(), "非 loopback 无 token 应返回安全警告");
         cfg.token = Some("secret".into());
-        assert!(check_security(&cfg).is_ok());
+        assert!(check_security(&cfg).unwrap().is_none());
         let loop_cfg = WebConfig { listen: "127.0.0.1:8791".into(), token: None, allow_enable: false };
-        assert!(check_security(&loop_cfg).is_ok());
+        assert!(check_security(&loop_cfg).unwrap().is_none());
+        let bad = WebConfig { listen: "".into(), token: None, allow_enable: false };
+        assert!(check_security(&bad).is_err());
     }
 
     #[test]

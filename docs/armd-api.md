@@ -1,6 +1,6 @@
-# armd API 参考（v0.4.0，更新 2026-11-24）
+# armd API 参考（v0.4.1，更新 2026-11-24）
 
-Dynamixel 机械臂串口守护进程：独占串口总线，对上层提供 NDJSON RPC 与发布订阅；持有标定档案（profile）；内置安全层（堵转/软限位/单电机隔离，v0.3.0 增加硬件保护：Bus Watchdog、Shutdown 审计、过温/欠压/过载、输出限幅、E-stop）。v0.4.0 增加内置 Web 控制台/HTTP API：浏览器一键快速释放每条臂的 torque（fail-safe），默认仅 loopback、release-only（不允许远程重新上力矩）。
+Dynamixel 机械臂串口守护进程：独占串口总线，对上层提供 NDJSON RPC 与发布订阅；持有标定档案（profile）；内置安全层（堵转/软限位/单电机隔离，v0.3.0 增加硬件保护：Bus Watchdog、Shutdown 审计、过温/欠压/过载、输出限幅、E-stop）。v0.4.0 增加内置 Web 控制台/HTTP API：浏览器一键快速释放每条臂的 torque（fail-safe）；v0.4.1 起 token 完全可选（默认无鉴权、适合家庭/可信局域网，需要收紧时配置 web.token）。
 
 > 完整 HTML 文档（含架构/安装/排障/示例）：`viking://resources/armd/armd.html`；
 > 本机文档站 http://127.0.0.1:8790/ ｜局域网 http://air.my:8790/ ｜机器可读规范 `viking://resources/armd/api.json`
@@ -936,7 +936,7 @@ E-stop（arm.estop）：全臂/指定电机 torque OFF + 清目标。
 
 ## Web 控制台（快速释放 torque）
 
-v0.4.0 起 armd 进程内直接提供极简 HTTP 服务 + 单页控制台，核心目标是安全地「一键快速释放每条机械臂的 torque」（fail-safe 动作），并提供 E-stop。页面与接口全部编进二进制：不引入 HTTP 框架、无外部资源/CDN，离线局域网可用；动作经进程内 dispatch（Daemon::web_call）复用 Unix socket RPC 的 arm.torque / arm.estop 语义与安全层，不存在第二套控制逻辑。默认只监听 127.0.0.1:8791 且只允许释放（allow_enable=false）；非 loopback 监听必须设置 token。完整使用说明见 docs/WEB-CONTROL.md。
+v0.4.0 起 armd 进程内直接提供极简 HTTP 服务 + 单页控制台，核心目标是安全地「一键快速释放每条机械臂的 torque」（fail-safe 动作），并提供 E-stop。v0.4.1 起 token 完全可选：未配置 web.token 时 /api/* 无需鉴权（页面不会弹 token 框），适合家庭/可信局域网；需要收紧时配置 web.token。页面与接口全部编进二进制：不引入 HTTP 框架、无外部资源/CDN，离线局域网可用；动作经进程内 dispatch（Daemon::web_call）复用 Unix socket RPC 的 arm.torque / arm.estop 语义与安全层，不存在第二套控制逻辑。默认只监听 127.0.0.1:8791 且只允许释放（allow_enable=false）；非 loopback 监听且未配置 token 时仍会启动，仅打印安全 WARNING。完整使用说明见 docs/WEB-CONTROL.md。
 
 ### 快速开始
 
@@ -959,17 +959,18 @@ v0.4.0 起 armd 进程内直接提供极简 HTTP 服务 + 单页控制台，核�
 ```
 launchctl kickstart -k gui/$(id -u)/com.armd   # air.my
 tail -5 /tmp/armd.log
-# [armd] Web 控制台: http://127.0.0.1:8791/ · 无 token（仅允许 loopback） · allow_enable=false
+# [armd] Web 控制台: http://127.0.0.1:8791/ · 无 token 鉴权（LAN 可直接访问） · allow_enable=false
 curl -s http://127.0.0.1:8791/api/health
-# {"ok":true,"service":"armd","version":"0.4.0","ts":...}
+# {"ok":true,"service":"armd","version":"0.4.1","ts":...}
 ```
 
 #### 3. 浏览器打开控制台
 
 ```
 # 本机：http://127.0.0.1:8791/ （/index.html、/armd-web 等价）
-# LAN/手机（air.my，需先改 listen=0.0.0.0:8791 并设置 token）：http://air.my:8791/
-# 配置 token 时页面会提示输入；页面每 1~2s 轮询 /api/status，主按钮=释放 torque
+# LAN/手机（air.my）：listen 改成 0.0.0.0:8791 即可，token 可选 → http://air.my:8791/
+# 默认无 token：打开即用、页面不会弹 token 框；需要收紧时再配置 web.token
+# 页面每 1~2s 轮询 /api/status，主按钮=释放 torque
 ```
 
 ### 配置（config 顶层 web 块）
@@ -977,7 +978,7 @@ curl -s http://127.0.0.1:8791/api/health
 | 配置项 | 默认值 | 说明 |
 |---|---|---|
 | `web.listen` | `"127.0.0.1:8791"` | HTTP 监听地址（host:port，IPv6 用 [::1]:8791）。web 字段缺省 = 不启动 Web（daemon 其余功能不受影响）。 |
-| `web.token` | `null` | API 访问令牌。设置后所有 /api/* 需鉴权（Authorization: Bearer / X-Armd-Token / ?token=）。非 loopback 监听（如 0.0.0.0:8791）必须设置非空 token，否则 armd 拒绝启动 Web 服务（日志报错、daemon 其余功能照常）。生成：openssl rand -hex 24。 |
+| `web.token` | `null` | API 访问令牌，**完全可选**（默认 null = 不鉴权；未配置时同 LAN 任何设备都能打开页面并释放 torque，适合家庭/可信局域网，页面不会弹 token 框）。设置后所有 /api/* 需鉴权（Authorization: Bearer / X-Armd-Token / ?token=）。生成：openssl rand -hex 24。 |
 | `web.allow_enable` | `false` | 是否允许 HTTP API 重新使能 torque（/api/.../torque/on）。默认关闭：Web 只能做释放/急停这类 fail-safe 动作，重新上力矩必须走 Unix socket/CLI。 |
 
 ### HTTP API
@@ -987,20 +988,20 @@ curl -s http://127.0.0.1:8791/api/health
 | 方法 | 路径 | 鉴权 | 请求体 | 成功响应 | 说明 |
 |---|---|---|---|---|---|
 | `GET` | `/、/index.html、/armd-web` | 不需要 | `—` | `单页 HTML（text/html; charset=utf-8）` | 内置控制台页面（含内联 CSS/JS，无外部资源）。 |
-| `GET` | `/api/health` | 需要* | `—` | `{"ok":true,"service":"armd","version":"0.4.0","ts":<ms>}` | 健康检查。 |
-| `GET` | `/api/status` | 需要* | `—` | `{"ok":true,"service":"armd","ts":<ms>,"version":"0.4.0","uptime_sec":<int>,"allow_enable":<bool>,"listen":"<addr>","arms":[…]（与 arm.list/arm.state 同源）}` | 所有臂状态快照（id/connected/hz/torque/motor_errors/stalls/protections/safety/stats 等）。 |
-| `POST` | `/api/arms/{arm}/torque/off` | 需要* | `可选 {"motors":[1,2]}（缺省=全部电机）` | `{"ok":true,"arm":"<id>","enable":false,"motors":[<实际释放的 motors>],"result":<arm.torque RPC 结果>,"elapsed_ms":<int>}` | 释放 torque（fail-safe，立即经该臂 urgent 队列执行，无需二次确认）。arm id 含 : 时客户端必须 URL-encode（%3A）。 |
-| `POST` | `/api/arms/{arm}/torque/on` | 需要* | `可选 {"motors":[…]}` | `同 off（enable:true）；allow_enable=false 时 HTTP 403 forbidden，不执行任何动作` | 重新使能 torque（受 allow_enable 限制；会清 stall/protections、重武装 Bus Watchdog、重下发输出限制）。 |
-| `POST` | `/api/torque/off` | 需要* | `{"arm":"<id>","motors":[…]?}` | `同 /api/arms/{arm}/torque/off` | curl/脚本便利别名。 |
-| `POST` | `/api/torque/on` | 需要* | `{"arm":"<id>","motors":[…]?}` | `同 on（受 allow_enable 限制）` | curl/脚本便利别名；默认 403。 |
-| `POST` | `/api/estop` | 需要* | `可选 {"arms":["<id>",…]}（缺省=全部臂）` | `{"ok":true,"results":{"<arm>":{"ok":true,"result":<arm.estop RPC 结果>} 或 {"ok":false,"error":{…}}},"elapsed_ms":<int>}` | E-stop：torque OFF + 清目标 + 清堵转标记，发 estop 事件；不会自动恢复。 |
+| `GET` | `/api/health` | 可选* | `—` | `{"ok":true,"service":"armd","version":"0.4.1","ts":<ms>}` | 健康检查。 |
+| `GET` | `/api/status` | 可选* | `—` | `{"ok":true,"service":"armd","ts":<ms>,"version":"0.4.1","uptime_sec":<int>,"token_required":<bool>,"allow_enable":<bool>,"listen":"<addr>","arms":[…]（与 arm.list/arm.state 同源）}` | 所有臂状态快照（id/connected/hz/torque/motor_errors/stalls/protections/safety/stats 等）。 v0.4.1 新增响应字段 token_required（服务端是否配置 web.token；页面据此隐藏 token 输入 UI）。 |
+| `POST` | `/api/arms/{arm}/torque/off` | 可选* | `可选 {"motors":[1,2]}（缺省=全部电机）` | `{"ok":true,"arm":"<id>","enable":false,"motors":[<实际释放的 motors>],"result":<arm.torque RPC 结果>,"elapsed_ms":<int>}` | 释放 torque（fail-safe，立即经该臂 urgent 队列执行，无需二次确认）。arm id 含 : 时客户端必须 URL-encode（%3A）。 |
+| `POST` | `/api/arms/{arm}/torque/on` | 可选* | `可选 {"motors":[…]}` | `同 off（enable:true）；allow_enable=false 时 HTTP 403 forbidden，不执行任何动作` | 重新使能 torque（受 allow_enable 限制；会清 stall/protections、重武装 Bus Watchdog、重下发输出限制）。 |
+| `POST` | `/api/torque/off` | 可选* | `{"arm":"<id>","motors":[…]?}` | `同 /api/arms/{arm}/torque/off` | curl/脚本便利别名。 |
+| `POST` | `/api/torque/on` | 可选* | `{"arm":"<id>","motors":[…]?}` | `同 on（受 allow_enable 限制）` | curl/脚本便利别名；默认 403。 |
+| `POST` | `/api/estop` | 可选* | `可选 {"arms":["<id>",…]}（缺省=全部臂）` | `{"ok":true,"results":{"<arm>":{"ok":true,"result":<arm.estop RPC 结果>} 或 {"ok":false,"error":{…}}},"elapsed_ms":<int>}` | E-stop：torque OFF + 清目标 + 清堵转标记，发 estop 事件；不会自动恢复。 |
 | `OPTIONS` | `任意路径` | 不需要 | `—` | `204 No Content（CORS 预检）` | 预检请求。 |
 
-\* 「需要」= 配置了非空 `web.token` 时；页面 `GET /` 不需要 token。
+\* 默认无 token、无需鉴权（页面不会弹 token 框）；配置非空 `web.token` 后所有 `/api/*` 需要鉴权，页面 `GET /` 仍不需要 token。
 
 ### 鉴权 / CORS / 限额
 
-配置了非空 web.token 时，所有 /api/* 需要鉴权；页面 GET / 不需要 token（方便打开）。
+默认无 token，所有 /api/* 无需鉴权（页面不会弹 token 框；页面用 GET /api/status 的 token_required 字段判断是否显示 token 输入 UI）。设置非空 web.token 后，所有 /api/* 需要鉴权；页面 GET / 始终不需要 token。
 
 - `Authorization: Bearer <token>`
 - `X-Armd-Token: <token>`
@@ -1008,7 +1009,7 @@ curl -s http://127.0.0.1:8791/api/health
 
 失败 → HTTP 401 {"ok":false,"error":{"code":"unauthorized","message":"..."}}；token 比较为常量时间比较。
 
-> web.listen 不是 loopback（127.0.0.1/localhost/::1）时必须设置非空 token，否则 armd 拒绝启动 Web 服务（日志报错；daemon 其余功能照常）。生成 token：openssl rand -hex 24。
+> token 可选（v0.4.1）：非 loopback 监听（如 0.0.0.0:8791）且未配置 token 时 armd 仍会启动 Web，只在启动日志打印安全 WARNING——同一局域网内任何设备都可访问页面并释放 torque（仅 fail-safe 方向，allow_enable=false 不能上力矩）。适合家庭/可信网络；需要收紧时配置非空 token（openssl rand -hex 24）。
 
 生成 token：
 
@@ -1080,14 +1081,14 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST "$ARMD/api/torque/on" \
 
 ### 安全注意事项
 
-- 默认 release-only：allow_enable=false 时 HTTP 只能释放/急停，不能重新上力矩；最坏情况（token 泄露/误点）也只是“松臂”，不会突然驱动机器人。
+- 默认 release-only：allow_enable=false 时 HTTP 只能释放/急停，不能重新上力矩；最坏情况（误点/同 LAN 设备访问）也只是“松臂”，不会突然驱动机器人。
 - 释放 = 失去保持力：torque OFF 后机械臂靠重力会掉/自由活动，点按钮前先托住/固定；E-stop 还会清目标，需显式重新给目标 + 使能才能恢复。
-- 非 loopback 监听强制 token；用 openssl rand -hex 24 生成随机 token，不要用可猜值；token 不入 git、不截图、不外发。
-- 不要把 8791 直接暴露公网：需要远程时用 SSH 端口转发 / Tailscale / WireGuard 等隧道；Web 是明文 HTTP，不提供 TLS。
-- loopback 无 token 时可被本机浏览器里的任意网页发 POST（CORS 只挡读响应）；担心此风险就给 loopback 也配 token。
+- token 完全可选（v0.4.1）：默认无鉴权，同 LAN 任何设备打开 http://<host>:8791/ 即可释放 torque（仅 fail-safe 方向）；适合家庭/可信网络。需要收紧时配置 web.token（三种传法见鉴权），用 openssl rand -hex 24 生成，不入 git/不截图。
+- 即使只做 fail-safe，也不建议把 8791 直接暴露公网：需要远程时用 SSH 端口转发 / Tailscale / WireGuard 等隧道；Web 是明文 HTTP（配了 token 时 token 也明文过网）。
+- 无 token 时，本机/同 LAN 浏览器里的任意网页都可能向该地址发 POST（CORS 只挡读响应，不挡请求）；介意误操作/跨站风险就配置 web.token 收紧。
 - Web 不是独立看门狗：armd 进程崩溃时 Web 一起失效；进程崩溃兜底是舵机 Bus Watchdog。Web 不能替代物理急停/断电。
 - 权限与 Unix socket RPC 等价（动作经 Daemon::web_call 复用 dispatch）；动作可在 arm.state/torque、event:"estop"、stats.torque_offs 与日志中审计。
-- 上 LAN/手机访问（air.my）：web.listen 改为 0.0.0.0:8791 + 非空 token，URL http://air.my:8791/；macOS 防火墙需允许 armd 接收传入连接；改完重启 armd。
+- 上 LAN/手机访问（air.my）：web.listen 改为 0.0.0.0:8791 即可（token 可选，家庭可信网络可不配），URL http://air.my:8791/；macOS 防火墙需允许 armd 接收传入连接；改完重启 armd。
 
 ## 错误码
 
@@ -1129,7 +1130,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST "$ARMD/api/torque/on" \
 | 配置项 | 默认值 | 说明 |
 |---|---|---|
 | `web.listen` | "127.0.0.1:8791" | HTTP 监听地址（host:port，IPv6 用 [::1]:8791）。web 字段缺省 = 不启动 Web（daemon 其余功能不受影响）。 |
-| `web.token` | null | API 访问令牌。设置后所有 /api/* 需鉴权（Authorization: Bearer / X-Armd-Token / ?token=）。非 loopback 监听（如 0.0.0.0:8791）必须设置非空 token，否则 armd 拒绝启动 Web 服务（日志报错、daemon 其余功能照常）。生成：openssl rand -hex 24。 |
+| `web.token` | null | API 访问令牌，**完全可选**（默认 null = 不鉴权；未配置时同 LAN 任何设备都能打开页面并释放 torque，适合家庭/可信局域网，页面不会弹 token 框）。设置后所有 /api/* 需鉴权（Authorization: Bearer / X-Armd-Token / ?token=）。生成：openssl rand -hex 24。 |
 | `web.allow_enable` | false | 是否允许 HTTP API 重新使能 torque（/api/.../torque/on）。默认关闭：Web 只能做释放/急停这类 fail-safe 动作，重新上力矩必须走 Unix socket/CLI。 |
 | `socket` | /tmp/armd.sock | 兼容字段：未配 listen 时等价 listen=[unix:<socket>] |
 | `listen` | [] | 监听地址数组：unix:<path> / tcp://host:port |
@@ -1177,10 +1178,18 @@ CLI：`python3 clients/python/armd_client.py --socket /tmp/armd.sock <info|arms|
 
 ## 版本
 
+### v0.4.1（2026-11-24）
+
+- Web 控制台 token 改为**完全可选**（用户决定「页面上 token 验证不是必要的」）：未配置 web.token 时 /api/* 无需鉴权，打开页面直接可用，页面不会弹 token 输入框
+- 非 loopback 监听（如 0.0.0.0:8791）且 token 为空时不再拒绝启动 Web，改为启动日志打印安全 WARNING（同一 LAN 内任何设备可访问并释放 torque；仅 fail-safe 方向，allow_enable 默认 false）
+- token 能力保留：配置 web.token 后仍支持 Authorization: Bearer / X-Armd-Token / ?token= 三种传法，页面在 401 时提示输入；适合需要收紧的部署
+- 适用场景：家庭/可信局域网直接使用；公网暴露需 SSH 隧道/VPN（Web 为明文 HTTP，不提供 TLS）
+- GET /api/status 响应新增 token_required（bool，服务端是否配置 web.token）：无 token 时为 false，页面据此隐藏 token 输入 UI；新增字段不破坏旧客户端
+
 ### v0.4.0（2026-11-24）
 
 - 新增内置 Web 控制台 + HTTP API：armd 进程内极简 HTTP 服务（std::net::TcpListener，无新依赖），单页控制台一键快速释放每条臂 torque / E-stop；默认只监听 127.0.0.1:8791
-- 新增配置 web.listen / web.token / web.allow_enable：非 loopback 监听必须设置非空 token，否则拒绝启动 Web 服务（日志报错、daemon 其余功能照常）；web 字段缺省 = 不启动
+- 新增配置 web.listen / web.token / web.allow_enable：非 loopback 监听必须设置非空 token，否则拒绝启动 Web 服务（日志报错、daemon 其余功能照常）——v0.4.1 起改为 token 可选、仅打印安全 WARNING，不再拒绝启动；web 字段缺省 = 不启动
 - HTTP API（复用进程内 RPC dispatch，语义与 Unix socket 一致）：GET /api/health、GET /api/status；POST /api/arms/{arm}/torque/off|on、/api/torque/off|on、/api/estop；token 支持 Authorization: Bearer / X-Armd-Token / ?token=；CORS 任意 Origin；请求体上限 64 KiB，每连接一线程
 - 安全默认 release-only：allow_enable=false 时重新使能 torque 一律 HTTP 403 且不执行动作；Web 只能做 fail-safe 释放/急停，重新上力矩走 Unix socket/CLI
 - 页面 web/armd-control.html 由 include_str! 编入二进制，无外部资源/CDN，离线 LAN 可用；arm id 路径支持 percent-decode（如 %3A）；响应带 Cache-Control: no-store / Connection: close

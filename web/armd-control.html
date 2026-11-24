@@ -618,9 +618,9 @@
         </div>
         <p>
           <a id="healthLink" href="/api/health" target="_blank" rel="noopener noreferrer">查看 /api/health</a>
-          · <button id="setTokenBtn" class="linklike" type="button">设置 token</button>
+          <span id="tokenControl">· <button id="setTokenBtn" class="linklike" type="button">设置 token</button></span>
         </p>
-        <p>token 状态：<span id="tokenState">未设置</span>；设置后每个 /api 请求都会附带 <code>Authorization: Bearer &lt;token&gt;</code>。</p>
+        <p id="tokenRow">token 状态：<span id="tokenState">未设置</span>；设置后每个 /api 请求都会附带 <code>Authorization: Bearer &lt;token&gt;</code>。</p>
       </section>
       <section>
         <h2>版本 / 文档</h2>
@@ -754,6 +754,8 @@
     copyCurl: $('copyCurl'),
     healthLink: $('healthLink'),
     setTokenBtn: $('setTokenBtn'),
+    tokenControl: $('tokenControl'),
+    tokenRow: $('tokenRow'),
     tokenState: $('tokenState'),
     webVer: $('webVer'),
     apiVer: $('apiVer'),
@@ -779,6 +781,7 @@
     authRequired: false,
     authSuppressedUntil: 0,
     tokenWaiter: null,
+    tokenRequired: null,
     authModalOpen: false,
     modalListeners: [],
     allowEnable: false,
@@ -922,6 +925,10 @@
     updateTokenState();
   }
   function updateTokenState() {
+    /* 服务端未配置 web.token 时（status.token_required=false）隐藏整块 token UI */
+    var required = state.tokenRequired !== false;
+    if (dom.tokenControl) dom.tokenControl.hidden = !required;
+    if (dom.tokenRow) dom.tokenRow.hidden = !required;
     var has = !!getToken();
     setText(dom.tokenState, has ? '已设置（仅本标签页）' : '未设置');
     setText(dom.tokenHint, has
@@ -1114,6 +1121,7 @@
     state.lastStatus = data;
     state.lastOkAt = Date.now();
     state.authRequired = false;
+    state.tokenRequired = data.token_required === true;
     state.allowEnable = data.allow_enable === true;
     setText(dom.ver, safeStr(data.version) || '—');
     setText(dom.uptime, typeof data.uptime_sec === 'number' ? fmtUptime(data.uptime_sec) : '—');

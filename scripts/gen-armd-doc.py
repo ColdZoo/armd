@@ -171,7 +171,7 @@ safety_defaults = table(
 
 safety_notes = "".join(f"<li>{esc(n)}</li>" for n in SAFETY["notes"])
 
-# ---------------------------------------------------------------- Web 控制台（v0.4.0）
+# ---------------------------------------------------------------- Web 控制台（v0.4.1，token 可选）
 WEB = API["web"]
 WEB_AUTH = WEB["auth"]
 
@@ -202,7 +202,7 @@ web_endpoints = (
             for e in WEB["endpoints"]
         ],
     )
-    + '<p class="muted">* 「需要」= 配置了非空 <code>web.token</code> 时；页面 <code>GET /</code> 不需要 token。</p>'
+    + '<p class="muted">* 默认无 token、无需鉴权（页面不会弹 token 框）；配置非空 <code>web.token</code> 后所有 <code>/api/*</code> 需要鉴权，页面 <code>GET /</code> 仍不需要 token。</p>'
 )
 
 web_auth = (
@@ -433,7 +433,7 @@ HTML = f'''<!DOCTYPE html>
       <div class="card"><b>RPC + 发布订阅</b><br>Unix socket / TCP 上的 NDJSON；任意语言可接</div>
       <div class="card"><b>标定档案</b><br>zero/sign/grip 由 armd 持有，自动历史快照可恢复</div>
       <div class="card"><b>安全层 + 硬件保护</b><br>堵转/软限位/单电机隔离 + Bus Watchdog/Shutdown/过温欠压/E-stop（v0.3.0）</div>
-      <div class="card"><b>Web 控制台</b><br>浏览器一键释放 torque / E-stop；默认仅 loopback、release-only（v0.4.0）</div>
+      <div class="card"><b>Web 控制台</b><br>浏览器一键释放 torque / E-stop；token 可选、默认仅 loopback、release-only（v0.4.1）</div>
       <div class="card"><b>ARM 下位机</b><br>交叉编译 aarch64/armv7，systemd + TCP + token</div>
     </div>
     <div class="note">快速判断"该不该用 armd"：只要你的程序需要读/写机械臂舵机，就应该连 armd；
@@ -460,10 +460,10 @@ python3 clients/python/armd_client.py --socket /tmp/armd.sock state koch_v1_1:fo
     <h3>3. 网络/下位机场景</h3>
     {code('''armd --config /etc/armd/config.json       # 板上：listen 含 tcp://0.0.0.0:8771 + token
 python3 clients/python/armd_client.py --socket tcp://arm-board.my:8771 --token $ARMD_TOKEN arms''')}
-    <h3>4. 浏览器一键释放 torque（v0.4.0 Web 控制台）</h3>
-    {code('''# 配置顶层加 web 块（缺省 = 不启动；非 loopback 必须 token）：
+    <h3>4. 浏览器一键释放 torque（v0.4.1 Web 控制台，token 可选）</h3>
+    {code('''# 配置顶层加 web 块（缺省 = 不启动；token 可选，不配则无需鉴权）：
 #   "web": {"listen": "127.0.0.1:8791", "token": null, "allow_enable": false}
-# 重启 armd 后打开（LAN/手机：listen=0.0.0.0:8791 + token → http://air.my:8791/）
+# 重启 armd 后打开（LAN/手机：listen=0.0.0.0:8791 即可 → http://air.my:8791/）
 open http://127.0.0.1:8791/
 curl -s http://127.0.0.1:8791/api/health
 curl -s -X POST http://127.0.0.1:8791/api/torque/off \\
@@ -883,7 +883,7 @@ def render_markdown() -> str:
         lines.append(
             f"| `{e['method']}` | `{e['path']}` | {e['auth']} | `{e['body']}` | `{e['result']}` | {e['desc']} |"
         )
-    lines += ["", "\\* 「需要」= 配置了非空 `web.token` 时；页面 `GET /` 不需要 token。", "", "### 鉴权 / CORS / 限额", "", WEB_AUTH["when"], ""]
+    lines += ["", "\\* 默认无 token、无需鉴权（页面不会弹 token 框）；配置非空 `web.token` 后所有 `/api/*` 需要鉴权，页面 `GET /` 仍不需要 token。", "", "### 鉴权 / CORS / 限额", "", WEB_AUTH["when"], ""]
     lines += [f"- `{w}`" for w in WEB_AUTH["ways"]]
     lines += ["", WEB_AUTH["fail"], "", f"> {WEB_AUTH['non_loopback']}", "", "生成 token：", "", "```bash", WEB_AUTH["token_cmd"], "```", "",
               f"CORS：{WEB['cors']}", "", "| 项目 | 限制 |", "|---|---|"]
