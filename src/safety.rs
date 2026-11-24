@@ -140,11 +140,13 @@ pub struct SoftLimitConfig {
     pub enabled: bool,
     /// 离 EEPROM 限位内侧保留的余量（counts）
     pub margin: i64,
+    /// 人工标定的绝对行程（counts，多圈坐标）：对所有 mode（含扩展位置模式）生效
+    pub joint_limits: std::collections::BTreeMap<u8, (i64, i64)>,
 }
 
 impl Default for SoftLimitConfig {
     fn default() -> Self {
-        Self { enabled: true, margin: 10 }
+        Self { enabled: true, margin: 10, joint_limits: Default::default() }
     }
 }
 
@@ -175,6 +177,7 @@ pub fn apply_soft_limit(
     limits: Option<(i64, i64)>,
     mode: Option<u16>,
     cfg: &SoftLimitConfig,
+    current: Option<i64>,
 ) -> SoftLimitOutcome {
     let requested = value;
     let extended = mode == Some(4);
@@ -222,6 +225,40 @@ pub fn apply_soft_limit(
                 warnings.push(format!(
                     "motor {motor} 的 EEPROM 限位非法（min={lo} >= max={hi}），跳过软限位"
                 ));
+            }
+        }
+    }
+
+    // 人工标定行程：对所有 mode 生效（扩展模式也管），防止连续关节绕线
+    if let Some((lo, hi)) = cfg.joint_limits.get(&motor).copied() {
+        if lo < hi {
+            min = Some(lo);
+            max = Some(hi);
+            let inside = |v: i64| v >= lo && v <= hi;
+            match current {
+                Some(cur) if !inside(cur) => {
+                    // 当前位置已在区间外（例如多圈坐标偏移）：不要拉到边界；
+                    // 目标是往区间里回时放行。
+                    if !inside(applied) {
+                        warnings.push(format!(
+                            "motor {motor} 当前位置 {cur} 已在人工行程 [{lo}..{hi}] 外，保持不动（目标 {applied} 也被拦截）"
+                        ));
+                        applied = cur;
+                    } else {
+                        warnings.push(format!(
+                            "motor {motor} 当前位置 {cur} 在人工行程外，允许回到目标 {applied}"
+                        ));
+                    }
+                }
+                _ => {
+                    let clamped = applied.clamp(lo, hi);
+                    if clamped != applied {
+                        warnings.push(format!(
+                            "motor {motor} 目标 {applied} 超出人工行程 [{lo}..{hi}]，已夹紧到 {clamped}"
+                        ));
+                        applied = clamped;
+                    }
+                }
             }
         }
     }
@@ -385,12 +422,36 @@ mod tests {
     // ------------------------------------------------------------ 软限位
 
     fn sl(enabled: bool, margin: i64) -> SoftLimitConfig {
-        SoftLimitConfig { enabled, margin }
+        SoftLimitConfig { enabled, margin, joint_limits: Default::default() }
+    }
+
+    #[test]
+    fn joint_limit_applies_in_extended_mode() {
+        let cfg = SoftLimitConfig {
+            enabled: true,
+            margin: 10,
+            joint_limits: std::collections::BTreeMap::from([(1u8, (-31i64, 4060i64))]),
+        };
+        // mode 4（扩展）也要夹紧
+        let out = apply_soft_limit(1, 5000, None, Some(4), &cfg, Some(2000));
+        assert!(out.clamped);
+        assert_eq!(out.applied, 4060);
+        let low = apply_soft_limit(1, -500, None, Some(4), &cfg, Some(2000));
+        assert_eq!(low.applied, -31);
+        // 区间内不动
+        let ok = apply_soft_limit(1, 2000, None, Some(4), &cfg, Some(2000));
+        assert!(!ok.clamped);
+        // 当前位置已在区间外：保持当前，不拉到边界
+        let hold = apply_soft_limit(1, 5000, None, Some(4), &cfg, Some(4100));
+        assert_eq!(hold.applied, 4100);
+        // 目标回到区间内：允许
+        let back = apply_soft_limit(1, 3900, None, Some(4), &cfg, Some(4100));
+        assert_eq!(back.applied, 3900);
     }
 
     #[test]
     fn soft_limit_within_limits_untouched() {
-        let out = apply_soft_limit(3, 2000, Some((1607, 3309)), None, &sl(true, 10));
+        let out = apply_soft_limit(3, 2000, Some((1607, 3309)), None, &sl(true, 10), None);
         assert_eq!(out.applied, 2000);
         assert!(!out.clamped);
         assert_eq!((out.min, out.max), (Some(1607), Some(3309)));
@@ -400,31 +461,31 @@ mod tests {
     #[test]
     fn soft_limit_clamps_into_eeprom_range() {
         // 已知坑：肘部 EEPROM Max=3309，上层写 3386 会被舵机静默拒绝
-        let out = apply_soft_limit(3, 3386, Some((1607, 3309)), Some(3), &sl(true, 10));
+        let out = apply_soft_limit(3, 3386, Some((1607, 3309)), Some(3), &sl(true, 10), None);
         assert_eq!(out.applied, 3299);
         assert!(out.clamped);
         assert_eq!(out.requested, 3386);
         assert_eq!(out.warnings.len(), 1);
         assert!(out.warnings[0].contains("软限位"), "{:?}", out.warnings);
 
-        let low = apply_soft_limit(3, 1500, Some((1607, 3309)), Some(3), &sl(true, 10));
+        let low = apply_soft_limit(3, 1500, Some((1607, 3309)), Some(3), &sl(true, 10), None);
         assert_eq!(low.applied, 1617);
         assert!(low.clamped);
     }
 
     #[test]
     fn soft_limit_absolute_range_always_applies() {
-        let out = apply_soft_limit(1, 5000, None, Some(3), &sl(false, 10));
+        let out = apply_soft_limit(1, 5000, None, Some(3), &sl(false, 10), None);
         assert_eq!(out.applied, POSITION_MAX);
         assert!(out.clamped);
         assert!(out.warnings.iter().any(|w| w.contains("绝对范围")), "{:?}", out.warnings);
-        let neg = apply_soft_limit(1, -5, None, Some(3), &sl(false, 10));
+        let neg = apply_soft_limit(1, -5, None, Some(3), &sl(false, 10), None);
         assert_eq!(neg.applied, POSITION_MIN);
     }
 
     #[test]
     fn soft_limit_unknown_limits_only_absolute() {
-        let out = apply_soft_limit(3, 4000, None, Some(3), &sl(true, 10));
+        let out = apply_soft_limit(3, 4000, None, Some(3), &sl(true, 10), None);
         assert_eq!(out.applied, 4000, "限位未知时不阻止写入（由状态暴露 limits 缺失）");
         assert!(!out.clamped);
         assert!(out.warnings.is_empty());
@@ -434,28 +495,28 @@ mod tests {
     #[test]
     fn soft_limit_extended_mode_allows_multiturn() {
         // 主臂（mode=4）：present 可以是 6133 / -856；不能按 0..4095 夹
-        let out = apply_soft_limit(1, 6133, Some((0, 4084)), Some(4), &sl(true, 10));
+        let out = apply_soft_limit(1, 6133, Some((0, 4084)), Some(4), &sl(true, 10), None);
         assert_eq!(out.applied, 6133);
         assert!(!out.clamped);
-        let neg = apply_soft_limit(5, -2889, Some((0, 4095)), Some(4), &sl(true, 10));
+        let neg = apply_soft_limit(5, -2889, Some((0, 4095)), Some(4), &sl(true, 10), None);
         assert_eq!(neg.applied, -2889);
         assert!(!neg.clamped);
         // 但扩展模式的绝对范围仍然生效
-        let huge = apply_soft_limit(1, 9_999_999, None, Some(4), &sl(true, 10));
+        let huge = apply_soft_limit(1, 9_999_999, None, Some(4), &sl(true, 10), None);
         assert_eq!(huge.applied, EXTENDED_POSITION_MAX);
         assert!(huge.clamped);
     }
 
     #[test]
     fn soft_limit_invalid_limits_skipped_with_warning() {
-        let out = apply_soft_limit(3, 2000, Some((3309, 1607)), Some(3), &sl(true, 10));
+        let out = apply_soft_limit(3, 2000, Some((3309, 1607)), Some(3), &sl(true, 10), None);
         assert_eq!(out.applied, 2000);
         assert!(out.warnings[0].contains("非法"), "{:?}", out.warnings);
     }
 
     #[test]
     fn soft_limit_narrow_range_uses_midpoint() {
-        let out = apply_soft_limit(3, 1000, Some((2000, 2005)), Some(3), &sl(true, 10));
+        let out = apply_soft_limit(3, 1000, Some((2000, 2005)), Some(3), &sl(true, 10), None);
         assert_eq!(out.applied, 2002, "行程比余量窄时取中点，不能返回非法区间");
         assert!(out.clamped);
     }

@@ -134,6 +134,7 @@ fn main() {
                     soft_limits: true,
                     soft_limit_mode: "clamp".into(),
                     soft_limit_margin: 10,
+            joint_limits: Default::default(),
                     torque_off_on_hardware_error: true,
                     max_temperature_c: 65.0,
                     min_voltage_v: Default::default(),

@@ -187,6 +187,11 @@ pub struct ArmConfig {
     /// 软限位内侧余量（counts）
     #[serde(default = "default_soft_limit_margin")]
     pub soft_limit_margin: i64,
+    /// 人工标定的绝对行程（counts，多圈坐标系），如 {"1": [-31, 4060], "5": [1038, 5106]}。
+    /// 对所有 Operating_Mode 生效（含扩展位置模式 4），用于连续关节防绕线；
+    /// 当前位置已在区间外时保持不动并告警（避免坐标偏移时被拉到边界）。
+    #[serde(default)]
+    pub joint_limits: std::collections::BTreeMap<String, [i64; 2]>,
 
     // ---------------------------------------------------------------- 硬件保护（v0.3.0）
     /// 检测到舵机硬件错误（latched error / overload / overheat / 编码器等）时，
@@ -306,6 +311,7 @@ mod tests {
             soft_limits: true,
             soft_limit_mode: "clamp".into(),
             soft_limit_margin: 10,
+            joint_limits: Default::default(),
             torque_off_on_hardware_error: true,
             max_temperature_c: 65.0,
             min_voltage_v: Default::default(),

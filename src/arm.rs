@@ -196,6 +196,8 @@ pub struct SafetyInfo {
     pub stall_load_pct: f64,
     pub stall_current_ma: i64,
     pub temperature_warn_c: f64,
+    /// 人工标定的多圈绝对行程（motor id → [min,max]），对所有 mode 生效
+    pub joint_limits: std::collections::BTreeMap<u8, [i64; 2]>,
 }
 
 impl SafetyInfo {
@@ -219,6 +221,9 @@ impl SafetyInfo {
             "stall_load_pct": self.stall_load_pct,
             "stall_current_ma": self.stall_current_ma,
             "temperature_warn_c": self.temperature_warn_c,
+            "joint_limits": self.joint_limits.iter()
+                .map(|(id, r)| (id.to_string(), serde_json::json!([r[0], r[1]])))
+                .collect::<serde_json::Map<String, Value>>(),
         })
     }
 }
@@ -456,6 +461,15 @@ impl ArmHandle {
                 .unwrap_or_else(|| ProfileStore::default_path(&cfg.id)));
         let profile = Arc::new(Mutex::new(profile_store.load()));
 
+        let joint_limits: std::collections::BTreeMap<u8, (i64, i64)> = cfg
+            .joint_limits
+            .iter()
+            .filter_map(|(k, v)| k.parse::<u8>().ok().map(|id| (id, (v[0], v[1]))))
+            .collect();
+        let joint_limits_json: std::collections::BTreeMap<u8, [i64; 2]> = joint_limits
+            .iter()
+            .map(|(id, (lo, hi))| (*id, [*lo, *hi]))
+            .collect();
         let safety_info = SafetyInfo {
             stall_protection: cfg.stall_protection,
             stall_timeout_ms: cfg.stall_timeout_ms,
@@ -475,6 +489,7 @@ impl ArmHandle {
             stall_load_pct: cfg.stall_load_pct,
             stall_current_ma: cfg.stall_current_ma,
             temperature_warn_c: cfg.temperature_warn_c,
+            joint_limits: joint_limits_json,
         };
         {
             let mut st = state.write().unwrap();
@@ -488,8 +503,11 @@ impl ArmHandle {
             tolerance: cfg.stall_tolerance.max(1),
             velocity_epsilon: cfg.stall_velocity_epsilon.max(0),
         };
-        let soft_limit_cfg =
-            SoftLimitConfig { enabled: cfg.soft_limits, margin: cfg.soft_limit_margin };
+        let soft_limit_cfg = SoftLimitConfig {
+            enabled: cfg.soft_limits,
+            margin: cfg.soft_limit_margin,
+            joint_limits: joint_limits.clone(),
+        };
 
         let worker = Worker {
             cfg: cfg.clone(),
@@ -1958,6 +1976,7 @@ impl Worker {
                 self.limits.get(&id).copied(),
                 self.modes.get(&id).copied(),
                 &self.soft_limit_cfg,
+                self.present.get(&id).copied(),
             );
             if out.clamped && self.soft_limit_reject() {
                 return Err(IoError::SoftLimit {
@@ -2118,6 +2137,7 @@ impl Worker {
                     self.limits.get(id).copied(),
                     self.modes.get(id).copied(),
                     &self.soft_limit_cfg,
+                    self.present.get(id).copied(),
                 );
                 if out.clamped && self.soft_limit_reject() {
                     return Err(IoError::SoftLimit {
