@@ -42,16 +42,16 @@ impl Conn for std::net::TcpStream {
 }
 
 #[derive(Debug)]
-struct RpcError {
-    code: String,
-    message: String,
+pub(crate) struct RpcError {
+    pub(crate) code: String,
+    pub(crate) message: String,
 }
 
 impl RpcError {
-    fn new(code: &str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &str, message: impl Into<String>) -> Self {
         Self { code: code.into(), message: message.into() }
     }
-    fn to_json(&self) -> Value {
+    pub(crate) fn to_json(&self) -> Value {
         json!({ "code": self.code, "message": self.message })
     }
 }
@@ -94,6 +94,23 @@ impl Daemon {
         let mut ids: Vec<String> = self.arms.keys().cloned().collect();
         ids.sort();
         ids
+    }
+
+    /// 内置 Web 控制台/HTTP API 的进程内 RPC 入口：复用 Unix socket 的 dispatch 语义，
+    /// 但不支持订阅方法（HTTP 不做流式推送）。
+    pub(crate) fn web_call(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
+        if method.starts_with("sub.") {
+            return Err(RpcError::new("bad_request", "HTTP API 不支持订阅方法（请用 Unix socket 订阅）"));
+        }
+        let (frame_tx, _frame_rx) = sync_channel(1);
+        let mut conn_subs: Vec<u64> = Vec::new();
+        let mut authed = true;
+        self.dispatch(method, params, &frame_tx, &mut conn_subs, &mut authed)
+    }
+
+    /// 进程已运行秒数（Web status 用）。
+    pub(crate) fn uptime_secs(&self) -> u64 {
+        self.started.elapsed().as_secs()
     }
 
     fn arm(&self, id: &str) -> Result<Arc<ArmHandle>, RpcError> {

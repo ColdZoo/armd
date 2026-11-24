@@ -108,6 +108,7 @@ fn main() {
                 listen: Vec::new(),
                 token: None,
                 identity: None,
+                web: None,
                 arms: vec![ArmConfig {
                     id: "sim".into(),
                     label: "sim arm".into(),
@@ -177,6 +178,10 @@ fn main() {
     };
     let daemon = Arc::new(Daemon::new(&cfg));
     println!("[armd] {} 个机械臂: {:?}", cfg.arms.len(), daemon.arm_ids());
+    // 内置 Web 控制台/HTTP API（可选；页面的核心动作是"快速释放 torque"）
+    if let Some(web_cfg) = cfg.web.clone() {
+        armd::web::spawn(daemon.clone(), web_cfg);
+    }
     if let Err(e) = daemon.serve() {
         eprintln!("[armd] 服务退出: {e}");
         std::process::exit(1);

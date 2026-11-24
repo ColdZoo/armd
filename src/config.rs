@@ -69,7 +69,34 @@ pub struct Config {
     /// 身份文件路径（默认 /tmp/armd-identity.json；/run/armd 可写时优先那里）
     #[serde(default)]
     pub identity: Option<String>,
+    /// 内置 Web 控制台/HTTP API（默认关闭；`web` 字段缺省时不起 HTTP 服务）
+    #[serde(default)]
+    pub web: Option<WebConfig>,
     pub arms: Vec<ArmConfig>,
+}
+
+/// 内置 Web 控制台/HTTP API 配置。目标：一键快速释放每条臂的 torque（fail-safe 动作）。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct WebConfig {
+    /// 监听地址，如 "127.0.0.1:8791"；非 loopback（如 0.0.0.0）必须同时设置 token
+    #[serde(default = "default_web_listen")]
+    pub listen: String,
+    /// API 访问令牌；设置后所有 /api/* 需要 `Authorization: Bearer <token>` 等
+    #[serde(default)]
+    pub token: Option<String>,
+    /// 是否允许 HTTP API 重新使能 torque（默认 false：Web 只能释放，不能上力矩）
+    #[serde(default)]
+    pub allow_enable: bool,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self { listen: default_web_listen(), token: None, allow_enable: false }
+    }
+}
+
+fn default_web_listen() -> String {
+    "127.0.0.1:8791".into()
 }
 
 impl Config {
@@ -348,6 +375,23 @@ mod tests {
         assert_eq!(a.profile_velocity_limit, 0);
         assert_eq!(a.profile_acceleration_limit, 0);
         assert!((a.temperature_warn_c - 55.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn config_parses_web_section() {
+        let text = r#"{"arms":[{"id":"a"}],
+            "web":{"listen":"0.0.0.0:8791","token":"secret","allow_enable":true}}"#;
+        let cfg: Config = serde_json::from_str(text).unwrap();
+        let w = cfg.web.expect("web 解析失败");
+        assert_eq!(w.listen, "0.0.0.0:8791");
+        assert_eq!(w.token.as_deref(), Some("secret"));
+        assert!(w.allow_enable);
+        // 缺省 web = 不启动；缺省值 = 127.0.0.1:8791 + 不允许 enable
+        let cfg2: Config = serde_json::from_str(r#"{"arms":[]}"#).unwrap();
+        assert!(cfg2.web.is_none());
+        let d = WebConfig::default();
+        assert_eq!(d.listen, "127.0.0.1:8791");
+        assert!(!d.allow_enable);
     }
 
     #[test]

@@ -19,6 +19,19 @@
     c.stalled(arm) / c.stalled(arm, 3)      # 是否（该电机）处于 stall 状态
     这些方法在旧版 armd（0.1.0）上会返回 ArmdError("unknown_method")；safety() 对缺失字段退化为 {}。
 
+Web 控制台 / HTTP API（v0.4.0，纯标准库）：
+    from armd_client import ArmdWebClient
+    w = ArmdWebClient("http://127.0.0.1:8791")           # token 也可用参数或环境变量 ARMD_WEB_TOKEN
+    w.health(); w.status(); w.arms()
+    w.release_torque("koch_v1_1:follower", motors=[3, 4])  # POST /api/arms/<arm>/torque/off
+    w.release_torque("koch_v1_1:follower")                  # 缺省 = 该臂全部电机
+    w.release_all()                                        # POST /api/estop（全部臂）
+    w.release_all(arms=["koch_v1_1:follower"])             # 只释放指定臂
+    w.enable_torque("koch_v1_1:follower")                  # POST .../torque/on；服务端默认 403 forbidden
+    # 服务端错误统一抛 ArmdError(code, message)；HTTP 不可达 -> ArmdError("unreachable")。
+    # 可用 CLI：web-status / web-release <arm> [--motors 3,4] / web-release-all / web-enable <arm>
+    #          （配合 --web-url / --web-token）。
+
 硬件保护层（v0.3.0）：
     c.estop(arm) / c.estop(arm, motors=[3])   # E-stop：torque OFF + 清目标，发 estop 事件
     c.restore_safety(arm)                     # 恢复 Shutdown/温度/速度上限到官方默认（EEPROM）
@@ -45,11 +58,18 @@ import itertools
 import json
 import os
 import socket
+import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 DEFAULT_SOCKET = "/tmp/armd.sock"
+
+#: 内置 Web 控制台/HTTP API 的默认地址（v0.4.0）
+WEB_DEFAULT_URL = "http://127.0.0.1:8791"
 
 #: 自动重连的退避上限（秒）
 RECONNECT_MAX_INTERVAL = 5.0
@@ -824,12 +844,143 @@ class StateStream:
             pass
 
 
+# ------------------------------------------------------------ Web 控制台 / HTTP API（v0.4.0）
+class ArmdWebClient:
+    """armd 内置 Web 控制台/HTTP API 客户端（v0.4.0，纯 Python 标准库）。
+
+    base_url 默认 http://127.0.0.1:8791；token 也可用环境变量 ARMD_WEB_TOKEN。
+    可配置了 web.token 时，请求自动带 `Authorization: Bearer <token>`。
+
+    - health() / status()：GET /api/health、/api/status
+    - arms()：status()["arms"]（与 arm.list/arm.state 同源）
+    - release_torque(arm, motors=None)：POST /api/arms/<urlencoded arm>/torque/off
+      （fail-safe 快速释放扭矩；motors 缺省 = 该臂配置的全部电机）
+    - release_all(arms=None)：POST /api/estop（arms 缺省 = 全部臂）
+    - enable_torque(arm, motors=None)：POST .../torque/on；服务端 web.allow_enable=false 时
+      HTTP 403，抛 ArmdError("forbidden", ...)，不会执行任何动作。
+
+    错误：服务端 {"ok":false,"error":{"code","message"}} -> ArmdError(code, message)；
+    非 JSON 的 HTTP 错误 -> ArmdError("http_<status>")；连接失败/超时 -> ArmdError("unreachable")。
+    """
+
+    def __init__(self, base_url: str = WEB_DEFAULT_URL, token: Optional[str] = None,
+                 timeout: float = 2.0):
+        base = (base_url or WEB_DEFAULT_URL).strip()
+        if "://" not in base:
+            base = "http://" + base
+        self.base_url = base.rstrip("/")
+        self.token = token or os.environ.get("ARMD_WEB_TOKEN") or None
+        self.timeout = float(timeout)
+
+    # ------------------------------------------------------------ 底层请求
+    def _request(self, method: str, path: str, body: Optional[dict] = None) -> Any:
+        """发一次 HTTP 请求并解析 JSON；错误统一转 ArmdError（不做重试）。"""
+        url = self.base_url + path
+        data = None
+        headers = {"Accept": "application/json"}
+        if body is not None:
+            data = json.dumps(body, separators=(",", ":")).encode("utf-8")
+            headers["Content-Type"] = "application/json; charset=utf-8"
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                raw = resp.read()
+        except urllib.error.HTTPError as e:
+            # 服务端错误帧：{"ok":false,"error":{"code","message"}}（见 web 契约）
+            raw = b""
+            try:
+                raw = e.read()
+            except Exception:
+                raw = b""
+            code = f"http_{e.code}"
+            message = f"HTTP {e.code} {e.reason}"
+            try:
+                payload = json.loads(raw.decode("utf-8")) if raw else None
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                payload = None
+            if isinstance(payload, dict):
+                err = payload.get("error")
+                if isinstance(err, dict) and err.get("code"):
+                    code = str(err["code"])
+                    message = str(err.get("message", message))
+            raise ArmdError(code, message) from None
+        except (urllib.error.URLError, OSError) as e:
+            reason = getattr(e, "reason", e)
+            raise ArmdError("unreachable", f"无法连接 {url}：{reason}") from None
+        try:
+            return json.loads(raw.decode("utf-8")) if raw else {}
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            raise ArmdError("bad_response", f"{url} 响应不是合法 JSON：{e}") from None
+
+    @staticmethod
+    def _arm_path(arm: str, action: str) -> str:
+        """`/api/arms/{urlencoded arm}/torque/{off|on}`（arm id 可能含 `:`，必须编码）。"""
+        return f"/api/arms/{urllib.parse.quote(str(arm), safe='')}/torque/{action}"
+
+    @staticmethod
+    def _motors_body(motors: Optional[Iterable[int]]) -> dict:
+        """请求体：motors 缺省发 {}（服务端缺省 = 全部电机）。"""
+        if motors is None:
+            return {}
+        return {"motors": [int(m) for m in motors]}
+
+    # ------------------------------------------------------------ API
+    def health(self) -> dict:
+        """GET /api/health -> {ok, service, version, ts}。"""
+        return self._request("GET", "/api/health")
+
+    def status(self) -> dict:
+        """GET /api/status -> {ok, version, uptime_sec, allow_enable, listen, arms:[...]}。"""
+        return self._request("GET", "/api/status")
+
+    def arms(self) -> List[dict]:
+        """status() 里的臂列表（与 Unix socket 的 arm.list/arm.state 同源）。"""
+        return self.status().get("arms") or []
+
+    def release_torque(self, arm: str, motors: Optional[Iterable[int]] = None) -> dict:
+        """快速释放扭矩（POST /api/arms/<arm>/torque/off，fail-safe，无二次确认）。
+
+        返回 {ok, arm, enable:false, motors:[实际释放的电机], result, elapsed_ms}。
+        """
+        return self._request("POST", self._arm_path(arm, "off"), self._motors_body(motors))
+
+    def release_all(self, arms: Optional[Iterable[str]] = None) -> dict:
+        """全部（或指定）机械臂 E-stop 释放（POST /api/estop）。
+
+        arms 缺省 = 全部臂。返回 {ok, results:{arm:{ok,result|error}}, elapsed_ms}；
+        单臂失败通过 results[arm].ok=false 表达（HTTP 仍是 200，整体 ok 为 false）。
+        """
+        body: dict = {}
+        if arms is not None:
+            body["arms"] = [str(a) for a in arms]
+        return self._request("POST", "/api/estop", body)
+
+    def enable_torque(self, arm: str, motors: Optional[Iterable[int]] = None) -> dict:
+        """重新使能扭矩（POST /api/arms/<arm>/torque/on；默认配置下服务端 403 forbidden）。"""
+        try:
+            return self._request("POST", self._arm_path(arm, "on"), self._motors_body(motors))
+        except ArmdError as e:
+            # 服务端正常会返回 {"error":{"code":"forbidden"}}；极旧/异常响应下兜底
+            if e.code == "http_403":
+                raise ArmdError("forbidden", e.message) from None
+            raise
+
+
 # ------------------------------------------------------------------ CLI
 def _parse_motors(text: Optional[str]) -> Optional[List[int]]:
     """'3,4' -> [3, 4]；None/空 -> None。"""
     if not text:
         return None
     return [int(x) for x in text.replace(" ", "").split(",") if x]
+
+
+def _parse_arms(text: Optional[str]) -> Optional[List[str]]:
+    """'arm1,arm2' -> ['arm1', 'arm2']；None/空 -> None。"""
+    if not text:
+        return None
+    return [x.strip() for x in text.split(",") if x.strip()]
 
 
 def _main() -> None:
@@ -839,6 +990,10 @@ def _main() -> None:
     ap.add_argument("--socket", default=DEFAULT_SOCKET,
                     help="Unix socket 路径，或 tcp://host:port")
     ap.add_argument("--token", default=None, help="访问令牌（也可用环境变量 ARMD_TOKEN）")
+    ap.add_argument("--web-url", default=WEB_DEFAULT_URL,
+                    help=f"内置 Web 控制台/HTTP API 地址（默认 {WEB_DEFAULT_URL}）")
+    ap.add_argument("--web-token", default=os.environ.get("ARMD_WEB_TOKEN"),
+                    help="Web API 访问令牌（也可用环境变量 ARMD_WEB_TOKEN）")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("info")
     sub.add_parser("arms")
@@ -874,7 +1029,33 @@ def _main() -> None:
     p.add_argument("arm"); p.add_argument("--motors", default=None, help="逗号分隔电机 id，如 3,4")
     p = sub.add_parser("protections", help="查看硬件保护事件（state.protections）")
     p.add_argument("arm"); p.add_argument("--health", action="store_true", help="同时输出 state.health")
+    # Web 控制台 / HTTP API（v0.4.0）
+    sub.add_parser("web-status", help="查看 Web API 状态（GET /api/status）")
+    p = sub.add_parser("web-release", help="快速释放机械臂 torque（POST .../torque/off）")
+    p.add_argument("arm"); p.add_argument("--motors", default=None, help="逗号分隔电机 id，如 3,4")
+    p = sub.add_parser("web-release-all", help="全部/指定机械臂 E-stop 释放（POST /api/estop）")
+    p.add_argument("--arms", default=None, help="逗号分隔 arm id，缺省=全部")
+    p = sub.add_parser("web-enable", help="重新使能 torque（默认配置下 403 forbidden）")
+    p.add_argument("arm"); p.add_argument("--motors", default=None, help="逗号分隔电机 id，如 3,4")
     args = ap.parse_args()
+    if args.cmd.startswith("web-"):
+        wc = ArmdWebClient(args.web_url, token=args.web_token)
+        try:
+            if args.cmd == "web-status":
+                print(json.dumps(wc.status(), ensure_ascii=False, indent=2))
+            elif args.cmd == "web-release":
+                print(json.dumps(wc.release_torque(args.arm, _parse_motors(args.motors)),
+                                 ensure_ascii=False, indent=2))
+            elif args.cmd == "web-release-all":
+                print(json.dumps(wc.release_all(_parse_arms(args.arms)),
+                                 ensure_ascii=False, indent=2))
+            else:  # web-enable
+                print(json.dumps(wc.enable_torque(args.arm, _parse_motors(args.motors)),
+                                 ensure_ascii=False, indent=2))
+        except ArmdError as e:
+            print(f"错误 [{e.code}]: {e.message}", file=sys.stderr)
+            sys.exit(1)
+        return
     c = ArmdClient(args.socket, token=args.token)
     try:
         if args.cmd == "info":

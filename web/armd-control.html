@@ -1,0 +1,1976 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0b0f14">
+<title>armd 控制台 · 快速释放 Torque</title>
+<link rel="icon" href="data:,">
+<style>
+  /* ============================================================
+     armd 控制台 —— 单文件、无外部资源、离线可用
+     设计目标：安全动作（释放 torque）大按钮、单手可点、暗色高对比
+     ============================================================ */
+  *, *::before, *::after { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+
+  :root {
+    --bg: #0b0f14;
+    --bg-elev: #111823;
+    --bg-elev-2: #17212d;
+    --border: #243244;
+    --border-strong: #35475e;
+    --text: #e8eef6;
+    --muted: #9aabbf;
+    --dim: #72859b;
+    --red: #ff3b30;
+    --red-soft: #ff6b60;
+    --red-border: rgba(255, 59, 48, 0.55);
+    --red-bg: rgba(255, 59, 48, 0.13);
+    --green: #2ecc71;
+    --green-border: rgba(46, 204, 113, 0.5);
+    --green-bg: rgba(46, 204, 113, 0.12);
+    --amber: #ffb020;
+    --amber-bg: rgba(255, 176, 32, 0.12);
+    --blue: #4aa8ff;
+    --focus: #7cd4ff;
+    --radius: 14px;
+    --font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial,
+            "Noto Sans SC", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", "Courier New", monospace;
+  }
+
+  html { color-scheme: dark; -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background: radial-gradient(1200px 620px at 82% -12%, #12202f 0%, var(--bg) 58%) fixed, var(--bg);
+    color: var(--text);
+    font-family: var(--font);
+    font-size: 16px;
+    line-height: 1.5;
+    -webkit-tap-highlight-color: rgba(255, 59, 48, 0.25);
+  }
+  body.modal-open { overflow: hidden; }
+  a { color: var(--blue); }
+  a:hover { color: #8fd0ff; }
+  :focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+  button { font-family: inherit; touch-action: manipulation; }
+  code, kbd { font-family: var(--mono); }
+  kbd {
+    display: inline-block;
+    padding: 1px 6px;
+    border: 1px solid var(--border-strong);
+    border-bottom-width: 2px;
+    border-radius: 6px;
+    background: #0a1017;
+    color: var(--text);
+    font-size: 12px;
+  }
+  .sr-only {
+    position: absolute !important;
+    width: 1px; height: 1px;
+    margin: -1px; padding: 0; border: 0;
+    clip: rect(0 0 0 0); clip-path: inset(50%);
+    overflow: hidden; white-space: nowrap;
+  }
+  .shell { max-width: 1180px; margin: 0 auto; padding: 16px 16px 44px; }
+
+  /* ---------- 顶部 ---------- */
+  .top {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px 26px;
+    align-items: flex-start;
+    justify-content: space-between;
+    padding: 8px 0 14px;
+  }
+  .brand { min-width: 0; flex: 1 1 420px; }
+  .brand h1 {
+    margin: 0;
+    font-size: clamp(19px, 2.4vw, 26px);
+    font-weight: 800;
+    letter-spacing: 0.01em;
+    line-height: 1.25;
+  }
+  .brand .sub { margin: 5px 0 0; color: var(--muted); font-size: 14px; }
+  .meta { display: flex; flex-direction: column; gap: 7px; align-items: flex-start; }
+  @media (min-width: 780px) { .meta { align-items: flex-end; text-align: right; } }
+  .conn {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    min-height: 40px;
+    padding: 6px 14px;
+    border: 1px solid var(--border-strong);
+    border-radius: 999px;
+    background: var(--bg-elev);
+    font-size: 14px;
+    font-weight: 700;
+  }
+  .dot { width: 11px; height: 11px; border-radius: 50%; background: var(--dim); flex: 0 0 auto; }
+  .conn.is-ok { border-color: var(--green-border); }
+  .conn.is-ok .dot { background: var(--green); box-shadow: 0 0 0 4px rgba(46, 204, 113, 0.18); animation: pulse 2s ease-in-out infinite; }
+  .conn.is-stale { border-color: var(--red-border); background: rgba(255, 59, 48, 0.08); }
+  .conn.is-stale .dot { background: var(--red); box-shadow: 0 0 0 4px rgba(255, 59, 48, 0.2); }
+  .conn.is-auth { border-color: rgba(255, 176, 32, 0.55); }
+  .conn.is-auth .dot { background: var(--amber); box-shadow: 0 0 0 4px rgba(255, 176, 32, 0.18); }
+  .meta-line { display: flex; flex-wrap: wrap; gap: 3px 14px; color: var(--muted); font-size: 13px; }
+  .meta-line b { color: var(--text); font-weight: 700; font-variant-numeric: tabular-nums; }
+  .meta-line .mono { font-family: var(--mono); }
+
+  /* ---------- 安全提示 ---------- */
+  .safety-banner {
+    display: flex;
+    gap: 10px;
+    align-items: flex-start;
+    margin: 0 0 14px;
+    padding: 13px 15px;
+    border: 1px solid rgba(255, 176, 32, 0.55);
+    border-left: 6px solid var(--amber);
+    border-radius: 12px;
+    background: var(--amber-bg);
+    color: #ffd88a;
+    font-size: 15px;
+    font-weight: 650;
+    line-height: 1.45;
+  }
+  .safety-banner .ico { flex: 0 0 auto; font-size: 18px; line-height: 1.2; }
+
+  /* ---------- 连接中断（sticky 红色横幅） ---------- */
+  .stale-banner {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 16px;
+    margin: 0 0 14px;
+    padding: 12px 16px;
+    border: 2px solid #ff9a92;
+    border-radius: 12px;
+    background: linear-gradient(180deg, #ff2d1f, #c5160c);
+    color: #fff;
+    font-weight: 800;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+  }
+  .stale-banner .stale-hint { font-weight: 500; font-size: 13px; color: #ffe3e0; flex: 1 1 260px; }
+  .stale-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+  .mini-btn {
+    min-height: 44px;
+    padding: 8px 14px;
+    border: 1px solid #ffd7d3;
+    border-radius: 9px;
+    background: rgba(0, 0, 0, 0.28);
+    color: #fff;
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .mini-btn:hover { background: rgba(0, 0, 0, 0.45); }
+
+  /* ---------- E-STOP ---------- */
+  .estop-zone {
+    margin: 0 0 18px;
+    padding: 16px;
+    border: 2px solid var(--red-border);
+    border-radius: var(--radius);
+    background: var(--bg-elev);
+    box-shadow: inset 0 0 0 1px rgba(255, 59, 48, 0.08);
+  }
+  .btn-estop {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    width: 100%;
+    min-height: 90px;
+    padding: 12px 16px;
+    border: 2px solid #ff8f88;
+    border-radius: 16px;
+    background: linear-gradient(180deg, #ff5046, #d31b10);
+    color: #fff;
+    font-size: clamp(20px, 4.2vw, 28px);
+    font-weight: 850;
+    letter-spacing: 0.03em;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+    cursor: pointer;
+  }
+  .btn-estop:hover { filter: brightness(1.08); }
+  .btn-estop:active { transform: translateY(1px); }
+  .btn-estop[disabled] { cursor: progress; filter: grayscale(0.25) brightness(0.85); }
+  .btn-estop .btn-sub { font-size: 13px; font-weight: 600; letter-spacing: 0; opacity: 0.94; }
+  .hint {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px 14px;
+    margin: 10px 0 0;
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .booting { margin: 16px 0; color: var(--muted); }
+
+  /* ---------- 机械臂卡片 ---------- */
+  .arms { display: grid; gap: 16px; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); }
+  @media (max-width: 430px) { .arms { grid-template-columns: 1fr; } }
+  .card {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 16px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--bg-elev);
+    box-shadow: 0 2px 14px rgba(0, 0, 0, 0.25);
+  }
+  .card.is-offline { border-style: dashed; border-color: var(--border-strong); }
+  .card.has-alarms { border-color: var(--red-border); box-shadow: inset 0 0 0 1px var(--red-border), 0 2px 14px rgba(0, 0, 0, 0.3); }
+  .card-head { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-start; justify-content: space-between; }
+  .card-title { min-width: 0; flex: 1 1 200px; }
+  .arm-name { margin: 0; font-size: 20px; font-weight: 750; line-height: 1.25; overflow-wrap: anywhere; }
+  .arm-id { display: inline-block; margin-top: 2px; color: var(--muted); font-family: var(--mono); font-size: 12.5px; overflow-wrap: anywhere; }
+  .badges { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 9px;
+    border: 1px solid var(--border-strong);
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.03);
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 700;
+    white-space: nowrap;
+  }
+  .badge.b-online { color: #8ff0b5; border-color: var(--green-border); background: var(--green-bg); }
+  .badge.b-offline { color: #ff9d96; border-color: var(--red-border); background: var(--red-bg); }
+  .badge.b-hz { color: #9ed2ff; border-color: rgba(74, 168, 255, 0.45); background: rgba(74, 168, 255, 0.1); font-variant-numeric: tabular-nums; }
+  .badge.b-sim { color: #e0b6ff; border-color: rgba(190, 120, 255, 0.5); background: rgba(190, 120, 255, 0.12); }
+  .badge.b-error { color: #fff; border-color: #ff6b60; background: #c9180d; }
+  .badge.b-key { color: var(--muted); }
+  .badge.b-motor-err { color: #ffb3ad; border-color: var(--red-border); background: var(--red-bg); font-weight: 600; }
+  .badge.b-stall { color: #ffd88a; border-color: rgba(255, 176, 32, 0.55); background: var(--amber-bg); font-weight: 600; }
+  .badge.b-protection { color: #ffb3ad; border-color: var(--red-border); background: rgba(255, 59, 48, 0.1); font-weight: 600; }
+  .arm-error { margin: 0; color: #ffb3ad; font-size: 13px; overflow-wrap: anywhere; }
+  .alarms { display: flex; flex-wrap: wrap; gap: 6px; }
+  .section-label {
+    margin: 0;
+    color: var(--dim);
+    font-size: 12px;
+    font-weight: 750;
+    letter-spacing: 0.05em;
+  }
+
+  /* ---------- 电机 torque 芯片 ---------- */
+  .motor-block { display: flex; flex-direction: column; gap: 8px; }
+  .chips { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 8px; }
+  .chip {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    min-height: 64px;
+    padding: 8px 10px;
+    border: 1px solid var(--border-strong);
+    border-radius: 12px;
+    background: var(--bg-elev-2);
+    color: var(--muted);
+    cursor: default;
+  }
+  .chip-id { font-family: var(--mono); font-size: 14px; font-weight: 750; color: var(--text); }
+  .chip-state { font-size: 12px; font-weight: 850; letter-spacing: 0.06em; }
+  .chip .chip-x { position: absolute; top: 3px; right: 8px; font-size: 14px; opacity: 0.75; }
+  .chip.on { border-color: var(--red-border); background: var(--red-bg); color: var(--red-soft); cursor: pointer; }
+  .chip.on .chip-state { color: var(--red-soft); }
+  .chip.on:hover { background: rgba(255, 59, 48, 0.24); }
+  .chip.on:active { transform: translateY(1px); }
+  .chip.off { border-color: var(--green-border); background: var(--green-bg); color: #8ff0b5; }
+  .chip.off .chip-state { color: var(--green); }
+  .chip.off .chip-x, .chip.unknown .chip-x { display: none; }
+  .chip.unknown { opacity: 0.8; }
+  .chip.pending { border-color: var(--amber); background: var(--amber-bg); color: var(--amber); cursor: progress; }
+  .chip.pending .chip-state { color: var(--amber); }
+  .chip:disabled { opacity: 1; }
+  .chip.pending { animation: blink 1s steps(2, end) infinite; }
+
+  /* ---------- 释放按钮 ---------- */
+  .btn-release {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    width: 100%;
+    min-height: 74px;
+    padding: 10px 14px;
+    border: 2px solid #ff8f88;
+    border-radius: 14px;
+    background: linear-gradient(180deg, #ff4b42, #cf1a0f);
+    color: #fff;
+    font-size: clamp(17px, 2.4vw, 21px);
+    font-weight: 850;
+    letter-spacing: 0.02em;
+    cursor: pointer;
+  }
+  .btn-release .btn-sub { font-size: 12.5px; font-weight: 600; letter-spacing: 0; opacity: 0.94; }
+  .btn-release:hover { filter: brightness(1.08); }
+  .btn-release:active { transform: translateY(1px); }
+  .btn-release[disabled] { cursor: progress; filter: grayscale(0.3) brightness(0.85); }
+
+  /* ---------- 重新使能（默认隐藏） ---------- */
+  .enable-zone {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    border: 1px dashed rgba(255, 176, 32, 0.55);
+    border-radius: 12px;
+    background: rgba(255, 176, 32, 0.05);
+  }
+  .btn-enable-open {
+    align-self: flex-start;
+    min-height: 64px;
+    padding: 8px 14px;
+    border: 1px solid rgba(255, 176, 32, 0.6);
+    border-radius: 10px;
+    background: transparent;
+    color: #ffd88a;
+    font-size: 14px;
+    font-weight: 750;
+    cursor: pointer;
+  }
+  .btn-enable-open:hover { background: rgba(255, 176, 32, 0.1); }
+  .enable-panel { display: flex; flex-direction: column; gap: 10px; }
+  .enable-warn { margin: 0; color: #ffd88a; font-size: 13px; font-weight: 600; line-height: 1.45; }
+  .enable-field { display: flex; flex-direction: column; gap: 6px; color: var(--muted); font-size: 12.5px; font-weight: 700; }
+  .enable-input {
+    width: 100%;
+    min-height: 56px;
+    padding: 10px 12px;
+    border: 1px solid var(--border-strong);
+    border-radius: 10px;
+    background: #0a0e13;
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 15px;
+  }
+  .enable-row { display: flex; flex-wrap: wrap; gap: 8px; }
+  .btn-danger {
+    flex: 1 1 170px;
+    min-height: 64px;
+    padding: 10px 18px;
+    border: 2px solid #ff8f88;
+    border-radius: 12px;
+    background: linear-gradient(180deg, #ff4b42, #cf1a0f);
+    color: #fff;
+    font-size: 15px;
+    font-weight: 850;
+    cursor: pointer;
+  }
+  .btn-danger:hover { filter: brightness(1.08); }
+  .btn-danger[disabled] { cursor: not-allowed; filter: grayscale(0.65) brightness(0.7); }
+  .btn-ghost {
+    min-height: 64px;
+    padding: 10px 18px;
+    border: 1px solid var(--border-strong);
+    border-radius: 12px;
+    background: var(--bg-elev-2);
+    color: var(--text);
+    font-size: 15px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .btn-ghost:hover { border-color: var(--focus); }
+  .btn-ghost[disabled] { cursor: not-allowed; filter: grayscale(0.5) brightness(0.75); }
+  .enable-status { margin: 0; min-height: 1em; color: var(--muted); font-size: 12.5px; }
+
+  /* ---------- 空状态 ---------- */
+  .empty {
+    padding: 30px 20px;
+    border: 2px dashed var(--border-strong);
+    border-radius: var(--radius);
+    background: var(--bg-elev);
+    color: var(--muted);
+    text-align: center;
+  }
+  .empty h2 { margin: 0 0 8px; color: var(--text); font-size: 18px; }
+  .empty p { margin: 6px 0; font-size: 14px; }
+  .empty code { color: #9ed2ff; background: #0a0e13; border: 1px solid var(--border); border-radius: 5px; padding: 1px 5px; }
+
+  /* ---------- 页脚 ---------- */
+  footer { margin-top: 28px; padding-top: 16px; border-top: 1px solid var(--border); color: var(--muted); font-size: 13.5px; }
+  .foot-grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); }
+  .foot-grid h2 { margin: 0 0 8px; color: var(--text); font-size: 14px; letter-spacing: 0.04em; }
+  .foot-grid p { margin: 7px 0; }
+  .foot-grid code {
+    padding: 2px 6px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: #0a0e13;
+    color: #9ed2ff;
+    overflow-wrap: anywhere;
+  }
+  .curl-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .copy-btn {
+    min-height: 48px;
+    padding: 6px 14px;
+    border: 1px solid var(--border-strong);
+    border-radius: 9px;
+    background: var(--bg-elev-2);
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .copy-btn:hover { border-color: var(--focus); }
+  .linklike {
+    min-height: 48px;
+    padding: 6px 4px;
+    border: 0;
+    background: none;
+    color: var(--blue);
+    font-size: inherit;
+    font-family: inherit;
+    text-decoration: underline;
+    cursor: pointer;
+  }
+  .linklike:hover { color: #8fd0ff; }
+
+  /* ---------- Toast ---------- */
+  .toasts {
+    position: fixed;
+    left: 16px;
+    right: 16px;
+    bottom: 16px;
+    z-index: 90;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-width: 560px;
+    margin-left: auto;
+    pointer-events: none;
+  }
+  @media (max-width: 560px) { .toasts { left: 10px; right: 10px; bottom: 10px; } }
+  .toast {
+    display: flex;
+    gap: 10px;
+    align-items: flex-start;
+    padding: 12px 14px;
+    border: 1px solid var(--border-strong);
+    border-radius: 12px;
+    background: #101823;
+    color: var(--text);
+    font-size: 14px;
+    font-weight: 600;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+    cursor: pointer;
+    pointer-events: auto;
+    animation: toast-in 0.16s ease-out;
+  }
+  .toast-dot { width: 10px; height: 10px; margin-top: 5px; border-radius: 50%; background: var(--blue); flex: 0 0 auto; }
+  .toast-text { overflow-wrap: anywhere; }
+  .toast.ok { border-color: var(--green-border); background: #0d2016; }
+  .toast.ok .toast-dot { background: var(--green); }
+  .toast.err { border-color: var(--red-border); background: #26100e; }
+  .toast.err .toast-dot { background: var(--red); }
+  .toast.warn { border-color: rgba(255, 176, 32, 0.55); background: #241b09; }
+  .toast.warn .toast-dot { background: var(--amber); }
+  .toast.leaving { opacity: 0; transform: translateY(6px); transition: opacity 0.2s ease, transform 0.2s ease; }
+
+  /* ---------- token 弹窗 ---------- */
+  .modal {
+    position: fixed;
+    inset: 0;
+    z-index: 100;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    background: rgba(3, 6, 10, 0.74);
+  }
+  .modal-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    width: min(540px, 100%);
+    max-height: calc(100vh - 32px);
+    overflow: auto;
+    padding: 20px;
+    border: 1px solid var(--border-strong);
+    border-radius: 16px;
+    background: var(--bg-elev-2);
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+  }
+  .modal-panel h2 { margin: 0; font-size: 19px; }
+  .modal-panel p { margin: 0; color: var(--muted); font-size: 14px; line-height: 1.5; }
+  .modal-input {
+    width: 100%;
+    min-height: 56px;
+    padding: 10px 12px;
+    border: 1px solid var(--border-strong);
+    border-radius: 10px;
+    background: #0a0e13;
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 15px;
+    letter-spacing: 0.04em;
+  }
+  .modal-error { min-height: 1em; color: #ffb3ad !important; font-size: 13px !important; }
+  .modal-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+  .modal-actions .btn-danger, .modal-actions .btn-ghost { flex: 0 1 auto; }
+
+  /* ---------- 动画 ---------- */
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+  @keyframes blink { 50% { opacity: 0.55; } }
+  @keyframes toast-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+  }
+  @media (max-width: 520px) {
+    .shell { padding: 12px 12px 36px; }
+    .btn-estop { min-height: 96px; }
+    .btn-release { min-height: 80px; }
+    .card { padding: 14px; }
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+
+  <!-- ===================== 顶部 ===================== -->
+  <header class="top">
+    <div class="brand">
+      <h1>armd 控制台 · 快速释放 Torque</h1>
+      <p class="sub">安全动作优先：单击即释放 torque，无需二次确认 · 页面内嵌于 armd，无外部依赖，可离线使用</p>
+    </div>
+    <div class="meta">
+      <div id="conn" class="conn" role="status" aria-live="polite">
+        <span class="dot" aria-hidden="true"></span>
+        <span id="connText">连接中…</span>
+      </div>
+      <div class="meta-line">
+        <span>版本 <b id="ver">—</b></span>
+        <span>运行 <b id="uptime">—</b></span>
+        <span>本机时间 <b id="clock" class="mono">—</b></span>
+      </div>
+    </div>
+  </header>
+
+  <p id="connAnnouncer" class="sr-only" aria-live="assertive"></p>
+
+  <!-- ===================== 安全提示 ===================== -->
+  <div class="safety-banner" role="note">
+    <span class="ico" aria-hidden="true">⚠</span>
+    <span><strong>安全提示：</strong>释放 torque 后机械臂会失去保持力，请先托住机械臂（或确保其已落在安全支撑上），再执行释放。</span>
+  </div>
+
+  <!-- ===================== 连接中断横幅 ===================== -->
+  <div id="staleBanner" class="stale-banner" role="region" aria-label="连接状态警告" hidden>
+    <span id="staleText">与 armd 的连接中断</span>
+    <span id="staleHint" class="stale-hint">仍在自动重试（每 500ms）。</span>
+    <span class="stale-actions">
+      <button id="staleRetry" class="mini-btn" type="button">立即重试</button>
+      <button id="staleAction" class="mini-btn" type="button" hidden>输入 token</button>
+    </span>
+  </div>
+
+  <main>
+    <!-- ===================== 全局 E-STOP ===================== -->
+    <section class="estop-zone" aria-label="全局紧急释放">
+      <button id="estopBtn" class="btn-estop" type="button">
+        <span id="estopLabel">全部释放（E-STOP）</span>
+        <span id="estopSub" class="btn-sub">将释放全部机械臂 torque</span>
+      </button>
+      <p class="hint">
+        <span>快捷键：<kbd>1</kbd>–<kbd>9</kbd> 释放第 N 条机械臂 · <kbd>Space</kbd> / <kbd>E</kbd> 全部释放（聚焦输入框/按钮时忽略）</span>
+        <span>释放为 fail-safe 动作：单次点击直接执行，不弹确认。</span>
+      </p>
+    </section>
+
+    <p id="booting" class="booting">正在连接 armd 并读取机械臂状态…</p>
+
+    <!-- ===================== 机械臂列表（动态渲染） ===================== -->
+    <section id="arms" class="arms" aria-label="机械臂列表" hidden></section>
+
+    <section id="empty" class="empty" hidden>
+      <h2>未发现机械臂</h2>
+      <p>armd 的 HTTP 服务已响应，但 <code>status.arms</code> 为空。请检查 <code>~/.config/armd/config.json</code> 的 <code>arms</code> 配置，或查看 daemon 日志。</p>
+      <p>上方「全部释放（E-STOP）」仍可点击，会向 armd 发送全部机械臂的释放请求。</p>
+    </section>
+  </main>
+
+  <!-- ===================== 页脚 ===================== -->
+  <footer>
+    <div class="foot-grid">
+      <section>
+        <h2>HTTP API</h2>
+        <p>API Base：<code id="apiBase">—</code></p>
+        <div class="curl-row">
+          <code id="curlExample">—</code>
+          <button id="copyCurl" class="copy-btn" type="button">复制</button>
+        </div>
+        <p>
+          <a id="healthLink" href="/api/health" target="_blank" rel="noopener noreferrer">查看 /api/health</a>
+          · <button id="setTokenBtn" class="linklike" type="button">设置 token</button>
+        </p>
+        <p>token 状态：<span id="tokenState">未设置</span>；设置后每个 /api 请求都会附带 <code>Authorization: Bearer &lt;token&gt;</code>。</p>
+      </section>
+      <section>
+        <h2>版本 / 文档</h2>
+        <p>页面版本（内嵌）：<b id="webVer">—</b> · API 版本：<b id="apiVer">—</b> · 监听：<code id="listenAddr">—</code></p>
+        <p>HTTP API 文档见 <code>docs/WEB-CONTROL.md</code>；RPC/协议文档见 <code>docs/armd-api.md</code>。</p>
+        <p>本页面只提供 fail-safe 的 torque 释放；重新使能默认关闭（allow_enable=false），开启后仍需输入 arm id 二次确认。</p>
+      </section>
+    </div>
+  </footer>
+</div>
+
+<!-- ===================== Toast 容器 ===================== -->
+<div id="toasts" class="toasts" aria-live="polite" aria-atomic="false"></div>
+
+<!-- ===================== token 弹窗 ===================== -->
+<div id="tokenModal" class="modal" hidden>
+  <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="tokenTitle" aria-describedby="tokenReason">
+    <h2 id="tokenTitle">需要访问 token</h2>
+    <p id="tokenReason">该 armd 配置了 web.token，需要访问令牌。输入后将重试刚才的请求。</p>
+    <label class="enable-field" for="tokenInput">访问 token
+      <input id="tokenInput" class="modal-input" type="password" autocomplete="off" spellcheck="false"
+             placeholder="粘贴 ~/.config/armd/config.json 中 web.token 的值">
+    </label>
+    <p id="tokenHint" class="hint"></p>
+    <p id="tokenError" class="modal-error" aria-live="polite"></p>
+    <div class="modal-actions">
+      <button id="tokenClear" class="btn-ghost" type="button" hidden>清除已存 token</button>
+      <button id="tokenCancel" class="btn-ghost" type="button">取消</button>
+      <button id="tokenSave" class="btn-danger" type="button">保存并重试</button>
+    </div>
+  </div>
+</div>
+
+<script>
+/* ============================================================
+ * armd Web 控制台（v0.4.0）
+ * - 每 500ms 轮询 GET /api/status，>2s 未成功则显示连接中断横幅
+ * - 释放：POST /api/arms/{arm}/torque/off（可选 {"motors":[id]}）
+ * - 全局：POST /api/estop
+ * - 401：弹出 token 输入框，存 sessionStorage，然后重试
+ * - 所有服务端字符串均通过 textContent 写入 DOM（不用 HTML 字符串拼接注入）
+ * ============================================================ */
+(function () {
+  'use strict';
+
+  /* ---------------- 常量 ---------------- */
+  var TOKEN_KEY = 'armd_web_token';
+  var STATUS_POLL_MS = 500;
+  /* 状态轮询严格 1.5s 超时；释放/使能动作放宽到 5s：服务端要经 arm worker
+     urgent 队列执行，socket 超时同为 5s，过早 abort 会误报失败。 */
+  var STATUS_TIMEOUT_MS = 1500;
+  var ACTION_TIMEOUT_MS = 5000;
+  var STALE_MS = 2000;
+  var AUTH_SUPPRESS_MS = 15000;
+  var MAX_TOASTS = 6;
+
+  var IS_FILE = window.location.protocol === 'file:';
+  /* 页面由 armd 同源提供；file:// 打开时回退到本机默认端口，便于离线调试 */
+  var API_BASE = IS_FILE ? 'http://127.0.0.1:8791' : window.location.origin;
+
+  var CODE_ZH = {
+    timeout: '请求超时',
+    network: '网络错误',
+    unauthorized: '未授权',
+    forbidden: '禁止操作',
+    bad_request: '请求错误',
+    not_found: '未找到',
+    method_not_allowed: '方法不允许',
+    internal: '服务内部错误',
+    bad_response: '响应异常',
+    queue_full: '队列已满',
+    serial_error: '串口错误',
+    no_such_arm: '机械臂不存在',
+    soft_limit: '软限位',
+    unknown_method: '未知方法'
+  };
+  var REASON_ZH = {
+    overheat: '过温',
+    overheating: '过热',
+    undervoltage: '欠压',
+    overload: '过载',
+    bus_watchdog: '总线看门狗',
+    servo_shutdown: '舵机自停',
+    temperature_warn: '温度预警',
+    hardware_error: '硬件错误',
+    hardware_alert: '硬件告警',
+    goal_delta: '目标跳变',
+    stall: '堵转',
+    input_voltage: '输入电压异常'
+  };
+  var ERROR_NAME_ZH = {
+    hardware_alert: '硬件告警',
+    input_voltage: '输入电压异常',
+    overheating: '过热',
+    motor_encoder: '编码器错误',
+    electrical_shock: '电气冲击',
+    overload: '过载',
+    reserved_bit: '保留位',
+    result_fail: '执行失败',
+    instruction_error: '指令错误',
+    crc_error: 'CRC 错误',
+    data_range_error: '数据范围错误',
+    data_length_error: '数据长度错误',
+    data_limit_error: '数据限位错误',
+    access_error: '访问错误',
+    unknown_instruction_error: '未知指令错误'
+  };
+
+  /* ---------------- DOM 引用 ---------------- */
+  function $(id) { return document.getElementById(id); }
+  var dom = {
+    conn: $('conn'),
+    connText: $('connText'),
+    connAnnouncer: $('connAnnouncer'),
+    ver: $('ver'),
+    uptime: $('uptime'),
+    clock: $('clock'),
+    staleBanner: $('staleBanner'),
+    staleText: $('staleText'),
+    staleHint: $('staleHint'),
+    staleRetry: $('staleRetry'),
+    staleAction: $('staleAction'),
+    estopBtn: $('estopBtn'),
+    estopLabel: $('estopLabel'),
+    estopSub: $('estopSub'),
+    booting: $('booting'),
+    arms: $('arms'),
+    empty: $('empty'),
+    apiBase: $('apiBase'),
+    curlExample: $('curlExample'),
+    copyCurl: $('copyCurl'),
+    healthLink: $('healthLink'),
+    setTokenBtn: $('setTokenBtn'),
+    tokenState: $('tokenState'),
+    webVer: $('webVer'),
+    apiVer: $('apiVer'),
+    listenAddr: $('listenAddr'),
+    toasts: $('toasts'),
+    tokenModal: $('tokenModal'),
+    tokenReason: $('tokenReason'),
+    tokenHint: $('tokenHint'),
+    tokenInput: $('tokenInput'),
+    tokenError: $('tokenError'),
+    tokenSave: $('tokenSave'),
+    tokenCancel: $('tokenCancel'),
+    tokenClear: $('tokenClear')
+  };
+
+  /* ---------------- 全局状态 ---------------- */
+  var state = {
+    startedAt: Date.now(),
+    lastStatus: null,
+    lastOkAt: 0,
+    polling: false,
+    pollTimer: null,
+    authRequired: false,
+    authSuppressedUntil: 0,
+    tokenWaiter: null,
+    authModalOpen: false,
+    modalListeners: [],
+    allowEnable: false,
+    cards: new Map(),
+    orderSignature: '',
+    busyArms: new Set(),
+    busyEstop: false,
+    connLabel: '',
+    lastAuthToastAt: 0
+  };
+
+  /* ---------------- 小工具 ---------------- */
+  function isObj(v) { return v !== null && typeof v === 'object' && !Array.isArray(v); }
+  function asArray(v) { return Array.isArray(v) ? v : []; }
+  function safeStr(v) {
+    if (typeof v === 'string') return v;
+    if (typeof v === 'number' || typeof v === 'boolean') return String(v);
+    return '';
+  }
+  function setText(node, text) { if (node) node.textContent = text === null || text === undefined ? '' : String(text); }
+  function clearNode(node) { while (node && node.firstChild) node.removeChild(node.firstChild); }
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+  function nowMs() {
+    if (window.performance && typeof window.performance.now === 'function') return window.performance.now();
+    return Date.now();
+  }
+  function toMotorId(v) {
+    if (typeof v === 'number' && isFinite(v)) return Math.trunc(v);
+    if (typeof v === 'string' && /^\d+$/.test(v.trim())) return Number(v.trim());
+    return null;
+  }
+  function numericKeySort(a, b) {
+    var na = Number(a), nb = Number(b);
+    if (isFinite(na) && isFinite(nb) && na !== nb) return na - nb;
+    return String(a).localeCompare(String(b));
+  }
+  function el(tag, props, children) {
+    var node = document.createElement(tag);
+    if (props) {
+      Object.keys(props).forEach(function (key) {
+        var val = props[key];
+        if (val === undefined) return;
+        if (key === 'text') node.textContent = val;
+        else if (key === 'className') node.className = val;
+        else if (key === 'attrs') {
+          Object.keys(val).forEach(function (a) {
+            if (val[a] !== false && val[a] !== null) node.setAttribute(a, String(val[a]));
+          });
+        } else if (key === 'dataset') {
+          Object.keys(val).forEach(function (d) { node.dataset[d] = String(val[d]); });
+        } else if (key === 'on') {
+          Object.keys(val).forEach(function (evt) { node.addEventListener(evt, val[evt]); });
+        } else {
+          node[key] = val;
+        }
+      });
+    }
+    if (children) {
+      children.forEach(function (child) { if (child !== null && child !== undefined) node.append(child); });
+    }
+    return node;
+  }
+  function fmtClock(d) {
+    return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+  }
+  function fmtUptime(sec) {
+    var s = Math.max(0, Math.floor(sec));
+    var d = Math.floor(s / 86400);
+    var h = Math.floor((s % 86400) / 3600);
+    var m = Math.floor((s % 3600) / 60);
+    var ss = s % 60;
+    if (d > 0) return d + '天 ' + pad2(h) + ':' + pad2(m) + ':' + pad2(ss);
+    if (h > 0) return h + 'h ' + pad2(m) + 'm ' + pad2(ss) + 's';
+    return m + 'm ' + pad2(ss) + 's';
+  }
+  function announce(text) {
+    if (!dom.connAnnouncer) return;
+    dom.connAnnouncer.textContent = '';
+    window.setTimeout(function () { dom.connAnnouncer.textContent = text; }, 40);
+  }
+
+  /* ---------------- 错误类型 ---------------- */
+  function ApiError(code, message, extra) {
+    this.name = 'ApiError';
+    this.code = code || 'error';
+    this.message = message || '请求失败';
+    if (isObj(extra)) {
+      if (typeof extra.status === 'number') this.status = extra.status;
+      if (extra.payload !== undefined) this.payload = extra.payload;
+    }
+  }
+  ApiError.prototype = Object.create(Error.prototype);
+  ApiError.prototype.constructor = ApiError;
+
+  function errorText(e) {
+    if (!e) return '未知错误';
+    if (e instanceof ApiError) return safeStr(e.message) || CODE_ZH[e.code] || e.code || '请求失败';
+    if (e instanceof Error) return safeStr(e.message) || '请求失败';
+    return String(e);
+  }
+  function errorMessageOf(data) {
+    if (isObj(data) && isObj(data.error)) {
+      var m = safeStr(data.error.message);
+      if (m) return m;
+      var c = safeStr(data.error.code);
+      if (c) return c;
+    }
+    return '';
+  }
+  function errorCodeOf(data) {
+    if (isObj(data) && isObj(data.error)) return safeStr(data.error.code);
+    return '';
+  }
+
+  /* ---------------- Toast ---------------- */
+  function toast(kind, text, lifeMs) {
+    if (!dom.toasts) return;
+    var t = el('div', { className: 'toast ' + kind, attrs: { role: 'status' } }, [
+      el('span', { className: 'toast-dot', attrs: { 'aria-hidden': 'true' } }),
+      el('span', { className: 'toast-text', text: text })
+    ]);
+    t.addEventListener('click', function () { t.remove(); });
+    dom.toasts.append(t);
+    while (dom.toasts.children.length > MAX_TOASTS) dom.toasts.firstChild.remove();
+    var life = typeof lifeMs === 'number' ? lifeMs : (kind === 'err' ? 9000 : 4500);
+    window.setTimeout(function () {
+      t.classList.add('leaving');
+      window.setTimeout(function () { t.remove(); }, 260);
+    }, life);
+  }
+
+  /* ---------------- token 存取（永不写日志） ---------------- */
+  function getToken() {
+    try { return window.sessionStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; }
+  }
+  function setToken(value) {
+    try {
+      if (value) window.sessionStorage.setItem(TOKEN_KEY, value);
+      else window.sessionStorage.removeItem(TOKEN_KEY);
+    } catch (e) { /* 隐私模式/禁用 storage：内存态仍可用，忽略 */ }
+    updateTokenState();
+  }
+  function updateTokenState() {
+    var has = !!getToken();
+    setText(dom.tokenState, has ? '已设置（仅本标签页）' : '未设置');
+    setText(dom.tokenHint, has
+      ? '本标签页已保存 token；如不正确请重新输入，或点击「清除已存 token」。'
+      : 'token 仅保存在 sessionStorage（本标签页），关闭标签页即清除；不会写入日志。');
+    if (dom.tokenClear) dom.tokenClear.hidden = !has;
+  }
+
+  /* ---------------- token 弹窗 ---------------- */
+  function showTokenModal(reason, done) {
+    if (!state.authModalOpen) {
+      state.authModalOpen = true;
+      state.modalListeners = [];
+      dom.tokenModal.hidden = false;
+      document.body.classList.add('modal-open');
+      setText(dom.tokenReason, reason || '该 armd 要求访问 token（HTTP 401）。输入后将重试刚才的请求。');
+      dom.tokenError.textContent = '';
+      dom.tokenInput.value = '';
+      updateTokenState();
+      window.setTimeout(function () {
+        try { dom.tokenInput.focus(); } catch (e) { /* ignore */ }
+      }, 30);
+    } else if (reason) {
+      setText(dom.tokenReason, reason);
+    }
+    if (typeof done === 'function') state.modalListeners.push(done);
+  }
+
+  function finishTokenModal(value) {
+    if (!state.authModalOpen) return;
+    state.authModalOpen = false;
+    dom.tokenModal.hidden = true;
+    document.body.classList.remove('modal-open');
+    dom.tokenInput.value = '';
+    dom.tokenError.textContent = '';
+    if (value !== null) setToken(value);
+    var listeners = state.modalListeners.slice();
+    state.modalListeners = [];
+    listeners.forEach(function (fn) {
+      try { fn(value); } catch (e) { /* ignore */ }
+    });
+  }
+
+  /* 401 时请求 token；并发请求共享同一个弹窗，取消后 15s 内不重复弹 */
+  function requestToken(reason) {
+    if (state.tokenWaiter) return state.tokenWaiter.promise;
+    if (Date.now() < state.authSuppressedUntil) return Promise.resolve(null);
+    state.authRequired = true;
+    updateConnectionUI();
+    if (!state.lastStatus && dom.booting) {
+      dom.booting.hidden = false;
+      setText(dom.booting, 'armd 要求访问 token，正在等待输入…');
+    }
+    var resolveFn = null;
+    var promise = new Promise(function (resolve) { resolveFn = resolve; });
+    state.tokenWaiter = { promise: promise, resolve: resolveFn };
+    showTokenModal(reason || 'armd 要求访问 token（HTTP 401）', function (value) {
+      var waiter = state.tokenWaiter;
+      state.tokenWaiter = null;
+      if (value === null) {
+        state.authSuppressedUntil = Date.now() + AUTH_SUPPRESS_MS;
+      } else {
+        state.authSuppressedUntil = 0;
+        state.authRequired = false;
+      }
+      if (waiter) waiter.resolve(value);
+    });
+    return promise;
+  }
+
+  function openTokenModalManually() {
+    if (state.authModalOpen) {
+      try { dom.tokenInput.focus(); } catch (e) { /* ignore */ }
+      return;
+    }
+    showTokenModal(
+      '手动设置访问 token。保存后立即用于所有 /api 请求；token 仅存于本标签页 sessionStorage，不写入日志。',
+      function (value) {
+        if (value === null) return;
+        state.authRequired = false;
+        state.authSuppressedUntil = 0;
+        toast('info', value ? 'token 已保存（仅本标签页）' : '已清除保存的 token');
+        updateConnectionUI();
+        void pollStatus();
+      }
+    );
+  }
+
+  /* ---------------- HTTP 封装（Authorization + 401 重试 + 超时） ---------------- */
+  async function apiFetch(path, opts) {
+    var options = opts || {};
+    var method = options.method || 'GET';
+    var timeoutMs = typeof options.timeoutMs === 'number' ? options.timeoutMs : ACTION_TIMEOUT_MS;
+    var body = options.body === undefined ? null : options.body;
+    var url = API_BASE + path;
+
+    for (var attempt = 0; attempt < 2; attempt++) {
+      var headers = { Accept: 'application/json' };
+      if (body !== null) headers['Content-Type'] = 'application/json';
+      var token = getToken();
+      if (token) headers['Authorization'] = 'Bearer ' + token;
+
+      var controller = new AbortController();
+      var timer = window.setTimeout(function () { controller.abort(); }, timeoutMs);
+      var response = null;
+      var text = '';
+      try {
+        response = await fetch(url, {
+          method: method,
+          headers: headers,
+          body: body === null ? undefined : JSON.stringify(body),
+          signal: controller.signal,
+          cache: 'no-store',
+          credentials: 'omit',
+          redirect: 'follow'
+        });
+        text = await response.text();
+      } catch (err) {
+        if (err && err.name === 'AbortError') throw new ApiError('timeout', '请求超时（' + timeoutMs + 'ms）');
+        throw new ApiError('network', '无法连接 armd：' + (err && err.message ? err.message : '网络错误'));
+      } finally {
+        window.clearTimeout(timer);
+      }
+
+      var data = {};
+      if (text) {
+        try { data = JSON.parse(text); }
+        catch (parseErr) { data = { ok: false, error: { code: 'bad_response', message: '响应不是合法 JSON' } }; }
+      }
+
+      if (response.status === 401) {
+        if (attempt > 0) throw new ApiError('unauthorized', 'token 不正确或未提供（HTTP 401）', { status: 401 });
+        var provided = await requestToken(errorMessageOf(data) || 'armd 要求访问 token（HTTP 401）');
+        if (provided === null) throw new ApiError('unauthorized', '未提供访问 token（HTTP 401）', { status: 401 });
+        continue;
+      }
+      if (!response.ok) {
+        throw new ApiError(
+          errorCodeOf(data) || ('http_' + response.status),
+          errorMessageOf(data) || ('HTTP ' + response.status),
+          { status: response.status, payload: data }
+        );
+      }
+      if (!isObj(data)) throw new ApiError('bad_response', '响应不是 JSON 对象');
+      return data;
+    }
+    throw new ApiError('unauthorized', '认证失败');
+  }
+
+  /* ---------------- 状态轮询 ---------------- */
+  function scheduleNextPoll() {
+    if (state.pollTimer) window.clearTimeout(state.pollTimer);
+    state.pollTimer = window.setTimeout(function () { void pollStatus(); }, STATUS_POLL_MS);
+  }
+
+  async function pollStatus() {
+    if (state.polling) return;
+    state.polling = true;
+    try {
+      var data = await apiFetch('/api/status', { timeoutMs: STATUS_TIMEOUT_MS });
+      applyStatus(data);
+    } catch (err) {
+      handlePollError(err);
+    } finally {
+      state.polling = false;
+      scheduleNextPoll();
+    }
+  }
+
+  function handlePollError(err) {
+    var unauthorized = (err && err.code === 'unauthorized') || (err && err.status === 401);
+    if (unauthorized) {
+      state.authRequired = true;
+      if (Date.now() - state.lastAuthToastAt > 10000) {
+        state.lastAuthToastAt = Date.now();
+        toast('warn', 'armd 要求访问 token：请在弹窗输入 web.token，或点页脚「设置 token」。', 7500);
+      }
+    }
+    if (!state.lastStatus && dom.booting) {
+      dom.booting.hidden = false;
+      setText(dom.booting, unauthorized
+        ? 'armd 要求访问 token，正在等待输入…'
+        : '无法连接 armd，正在自动重试…');
+    }
+    updateConnectionUI();
+  }
+
+  function applyStatus(data) {
+    if (!isObj(data)) return;
+    state.lastStatus = data;
+    state.lastOkAt = Date.now();
+    state.authRequired = false;
+    state.allowEnable = data.allow_enable === true;
+    setText(dom.ver, safeStr(data.version) || '—');
+    setText(dom.uptime, typeof data.uptime_sec === 'number' ? fmtUptime(data.uptime_sec) : '—');
+    setText(dom.webVer, safeStr(data.version) || '—');
+    setText(dom.apiVer, safeStr(data.version) || '—');
+    setText(dom.listenAddr, safeStr(data.listen) || '（同源）');
+    if (dom.booting) dom.booting.hidden = true;
+    renderArms(asArray(data.arms));
+    updateConnectionUI();
+    updateTokenState();
+  }
+
+  /* ---------------- 连接状态 / 陈旧检测 ---------------- */
+  function updateConnectionUI() {
+    var now = Date.now();
+    var age = state.lastOkAt ? now - state.lastOkAt : null;
+    var stale = age === null ? (now - state.startedAt > STALE_MS) : (age > STALE_MS);
+    var isAuth = state.authRequired === true;
+
+    if (dom.conn) {
+      dom.conn.classList.toggle('is-ok', !stale && !isAuth);
+      dom.conn.classList.toggle('is-stale', stale && !isAuth);
+      dom.conn.classList.toggle('is-auth', isAuth);
+    }
+    var label;
+    if (isAuth) label = '需要访问 token';
+    else if (!state.lastStatus) label = stale ? '连接失败' : '连接中…';
+    else if (stale) label = '连接中断';
+    else label = '已连接';
+
+    if (label !== state.connLabel) {
+      state.connLabel = label;
+      setText(dom.connText, label);
+      announce('armd 连接状态：' + label);
+    }
+
+    var showBanner = stale || isAuth;
+    if (dom.staleBanner) dom.staleBanner.hidden = !showBanner;
+    if (showBanner) {
+      var text;
+      if (isAuth) text = '与 armd 的连接中断（需要访问 token）';
+      else if (age === null) text = '与 armd 的连接中断（尚未收到状态）';
+      else text = '与 armd 的连接中断（最后更新 ' + Math.floor(age / 1000) + 's 前）';
+      setText(dom.staleText, text);
+      setText(dom.staleHint, isAuth
+        ? 'armd 要求认证：请输入 web.token（或点击页脚「设置 token」）。'
+        : '仍在自动重试（每 500ms）。释放按钮保持可用，网络恢复后可立即执行。');
+      if (dom.staleAction) dom.staleAction.hidden = !isAuth;
+    }
+  }
+
+  /* ---------------- 机械臂数据读取 ---------------- */
+  function armIdOf(arm) {
+    if (!isObj(arm)) return '';
+    var id = arm.id;
+    if (typeof id === 'string' && id) return id;
+    if (typeof id === 'number') return String(id);
+    return '';
+  }
+  function currentArms() {
+    var st = state.lastStatus;
+    if (!isObj(st) || !Array.isArray(st.arms)) return [];
+    return st.arms.filter(isObj);
+  }
+  function findArm(armId) {
+    var list = currentArms();
+    for (var i = 0; i < list.length; i++) {
+      if (armIdOf(list[i]) === armId) return list[i];
+    }
+    return null;
+  }
+  function isMotorOn(arm, motor) {
+    if (!isObj(arm) || !isObj(arm.torque)) return false;
+    return arm.torque[String(motor)] === true;
+  }
+  function hasTorqueInfo(arm, motor) {
+    return isObj(arm) && isObj(arm.torque) && Object.prototype.hasOwnProperty.call(arm.torque, String(motor));
+  }
+  function motorIds(arm) {
+    var ids = new Set();
+    if (isObj(arm)) {
+      asArray(arm.motors).forEach(function (m) {
+        var n = toMotorId(m);
+        if (n !== null) ids.add(n);
+      });
+      ['torque', 'motor_errors', 'stalls', 'protections'].forEach(function (field) {
+        var obj = arm[field];
+        if (isObj(obj)) {
+          Object.keys(obj).forEach(function (k) {
+            var n = toMotorId(k);
+            if (n !== null) ids.add(n);
+          });
+        }
+      });
+    }
+    return Array.from(ids).sort(function (a, b) { return a - b; });
+  }
+
+  /* ---------------- 卡片渲染（就地更新，避免输入被轮询冲掉） ---------------- */
+  function createCard(id) {
+    var root = el('article', {
+      className: 'card',
+      attrs: { 'data-arm-id': id, 'aria-label': '机械臂 ' + id }
+    });
+    var head = el('header', { className: 'card-head' });
+    var titleWrap = el('div', { className: 'card-title' });
+    var nameEl = el('h2', { className: 'arm-name' });
+    var idEl = el('code', { className: 'arm-id', attrs: { title: 'arm id' } });
+    titleWrap.append(nameEl, idEl);
+
+    var badges = el('div', { className: 'badges' });
+    var bOnline = el('span', { className: 'badge b-offline', text: '离线' });
+    var bHz = el('span', { className: 'badge b-hz', text: 'hz —' });
+    var bSim = el('span', { className: 'badge b-sim', text: 'SIM' });
+    var bError = el('span', { className: 'badge b-error', text: '错误' });
+    var bKey = el('span', { className: 'badge b-key' });
+    badges.append(bOnline, bHz, bSim, bError, bKey);
+    head.append(titleWrap, badges);
+
+    var errorLine = el('p', { className: 'arm-error', hidden: true });
+    var alarms = el('div', { className: 'alarms' });
+
+    var motorBlock = el('div', { className: 'motor-block' });
+    var motorLabel = el('p', {
+      className: 'section-label',
+      text: '电机 Torque（ON = 已使能；点击 ON 立即释放该电机）'
+    });
+    var chips = el('div', { className: 'chips', attrs: { role: 'group', 'aria-label': '电机 torque 状态' } });
+    var chipsEmpty = el('p', { className: 'arm-error', text: '尚未上报电机状态（torque 字段为空）' });
+    motorBlock.append(motorLabel, chips, chipsEmpty);
+
+    var actions = el('div', { className: 'card-actions' });
+    var releaseBtn = el('button', { className: 'btn-release', attrs: { type: 'button' } });
+    var releaseMain = el('span', { className: 'btn-main-label', text: '释放 TORQUE 全部' });
+    var releaseSub = el('span', { className: 'btn-sub' });
+    releaseBtn.append(releaseMain, releaseSub);
+    actions.append(releaseBtn);
+    releaseBtn.addEventListener('click', function () { void releaseArm(id, null); });
+
+    /* 重新使能：仅 allow_enable=true 时显示（默认隐藏） */
+    var enableZone = el('div', { className: 'enable-zone', hidden: true });
+    var enableOpenBtn = el('button', { className: 'btn-enable-open', attrs: { type: 'button' }, text: '重新使能 torque…' });
+    var enablePanel = el('div', { className: 'enable-panel', hidden: true });
+    var enableWarn = el('p', { className: 'enable-warn' });
+    var enableInput = el('input', {
+      className: 'enable-input',
+      type: 'text',
+      attrs: { placeholder: '输入完整 arm id 以确认', autocomplete: 'off', spellcheck: 'false' }
+    });
+    var enableField = el('label', { className: 'enable-field' });
+    enableField.append(el('span', { text: '确认 arm id（危险操作）' }), enableInput);
+    var enableRow = el('div', { className: 'enable-row' });
+    var enableConfirm = el('button', { className: 'btn-danger', attrs: { type: 'button', disabled: true }, text: '确认重新使能（危险）' });
+    var enableCancel = el('button', { className: 'btn-ghost', attrs: { type: 'button' }, text: '取消' });
+    enableRow.append(enableConfirm, enableCancel);
+    var enableStatus = el('p', { className: 'enable-status', attrs: { 'aria-live': 'polite' } });
+    enablePanel.append(enableWarn, enableField, enableRow, enableStatus);
+    enableZone.append(enableOpenBtn, enablePanel);
+
+    root.append(head, errorLine, alarms, motorBlock, actions, enableZone);
+
+    var card = {
+      id: id,
+      root: root,
+      nameEl: nameEl,
+      idEl: idEl,
+      bOnline: bOnline,
+      bHz: bHz,
+      bSim: bSim,
+      bError: bError,
+      bKey: bKey,
+      errorLine: errorLine,
+      alarms: alarms,
+      chips: chips,
+      chipsEmpty: chipsEmpty,
+      chipsMap: new Map(),
+      chipOrder: '',
+      releaseBtn: releaseBtn,
+      releaseMain: releaseMain,
+      releaseSub: releaseSub,
+      enableZone: enableZone,
+      enableOpenBtn: enableOpenBtn,
+      enablePanel: enablePanel,
+      enableWarn: enableWarn,
+      enableInput: enableInput,
+      enableConfirm: enableConfirm,
+      enableCancel: enableCancel,
+      enableStatus: enableStatus,
+      arm: null,
+      index: -1,
+      pendingAll: false,
+      pendingMotors: new Set(),
+      enablePanelOpen: false
+    };
+
+    enableOpenBtn.addEventListener('click', function () { openEnablePanel(card); });
+    enableInput.addEventListener('input', function () { updateEnableConfirm(card); });
+    enableInput.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter') { ev.preventDefault(); void tryEnable(card); }
+    });
+    enableConfirm.addEventListener('click', function () { void tryEnable(card); });
+    enableCancel.addEventListener('click', function () { closeEnablePanel(card); });
+
+    return card;
+  }
+
+  function createChip(card, motor) {
+    var root = el('button', { className: 'chip', attrs: { type: 'button' } });
+    var idEl = el('span', { className: 'chip-id', text: 'M' + motor });
+    var stEl = el('span', { className: 'chip-state', text: '—' });
+    var xEl = el('span', { className: 'chip-x', attrs: { 'aria-hidden': 'true' }, text: '×' });
+    root.append(idEl, stEl, xEl);
+    root.addEventListener('click', function () { onChipClick(card, motor); });
+    return { root: root, idEl: idEl, stEl: stEl, xEl: xEl };
+  }
+
+  function onChipClick(card, motor) {
+    if (!card || !card.arm) return;
+    if (!isMotorOn(card.arm, motor)) return;
+    if (state.busyArms.has(card.id) || state.busyEstop) return;
+    void releaseArm(card.id, [motor]);
+  }
+
+  function renderArms(list) {
+    var seen = new Set();
+    var ordered = [];
+    for (var i = 0; i < list.length; i++) {
+      var arm = list[i];
+      if (!isObj(arm)) continue;
+      var id = armIdOf(arm);
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      ordered.push(id);
+      var card = state.cards.get(id);
+      if (!card) {
+        card = createCard(id);
+        state.cards.set(id, card);
+      }
+      updateCard(card, arm, i);
+    }
+    Array.from(state.cards.keys()).forEach(function (id) {
+      if (seen.has(id)) return;
+      var old = state.cards.get(id);
+      if (old) old.root.remove();
+      state.cards.delete(id);
+    });
+    var signature = ordered.join('\u0000');
+    if (signature !== state.orderSignature) {
+      state.orderSignature = signature;
+      ordered.forEach(function (id) { dom.arms.append(state.cards.get(id).root); });
+    }
+    dom.arms.hidden = ordered.length === 0;
+    dom.empty.hidden = ordered.length !== 0;
+    updateEstopUI();
+  }
+
+  function updateCard(card, arm, index) {
+    card.arm = arm;
+    card.index = index;
+    var id = card.id;
+    var label = safeStr(arm.label);
+    setText(card.nameEl, label || id);
+    setText(card.idEl, id);
+
+    var connected = arm.connected === true;
+    card.bOnline.textContent = connected ? '在线' : '离线';
+    card.bOnline.className = 'badge ' + (connected ? 'b-online' : 'b-offline');
+    var hz = typeof arm.hz === 'number' && isFinite(arm.hz) ? arm.hz.toFixed(1) + ' Hz' : 'hz —';
+    setText(card.bHz, hz);
+    card.bSim.hidden = arm.sim !== true;
+    var err = safeStr(arm.error);
+    card.bError.hidden = !err;
+    if (err) card.bError.setAttribute('title', err);
+    else card.bError.removeAttribute('title');
+    var keyNum = index + 1;
+    card.bKey.hidden = keyNum < 1 || keyNum > 9;
+    if (keyNum >= 1 && keyNum <= 9) setText(card.bKey, '键 ' + keyNum);
+
+    card.root.classList.toggle('is-online', connected);
+    card.root.classList.toggle('is-offline', !connected);
+    card.errorLine.hidden = !err;
+    setText(card.errorLine, err ? '错误：' + err : '');
+
+    renderAlarms(card);
+    renderChips(card);
+    updateReleaseButton(card);
+    updateEnableZone(card);
+    card.root.classList.toggle('has-alarms', card.alarms.childElementCount > 0);
+  }
+
+  function renderAlarms(card) {
+    var arm = card.arm;
+    clearNode(card.alarms);
+    if (!isObj(arm)) return;
+
+    /* motor_errors: { "3": {code, hardware_bits, names:[...], message} } */
+    if (isObj(arm.motor_errors)) {
+      Object.keys(arm.motor_errors).sort(numericKeySort).forEach(function (key) {
+        var motor = toMotorId(key);
+        var errObj = arm.motor_errors[key];
+        var names = isObj(errObj) && Array.isArray(errObj.names)
+          ? errObj.names.map(safeStr).filter(Boolean) : [];
+        var codeHex = isObj(errObj) && typeof errObj.code === 'number'
+          ? '0x' + errObj.code.toString(16).toUpperCase().padStart(2, '0') : '';
+        var parts = names.length
+          ? names.map(function (n) { return ERROR_NAME_ZH[n] || n; })
+          : ['硬件错误'];
+        var badge = el('span', {
+          className: 'badge b-motor-err',
+          text: 'M' + (motor === null ? key : motor) + ' ' + parts.join('·') +
+                (codeHex ? '（' + codeHex + '）' : '')
+        });
+        var title = [];
+        if (isObj(errObj)) {
+          if (codeHex) title.push('code=' + codeHex);
+          if (names.length) title.push('names=' + names.join(','));
+          if (typeof errObj.hardware_bits === 'number') {
+            title.push('hardware_bits=0x' + errObj.hardware_bits.toString(16).toUpperCase());
+          }
+          var msg = safeStr(errObj.message);
+          if (msg) title.push(msg);
+        }
+        if (title.length) badge.setAttribute('title', title.join(' · '));
+        card.alarms.append(badge);
+      });
+    }
+
+    /* stalls: { "2": {motor, reason, position, goal, stall_ms, torque_off, ...} } */
+    if (isObj(arm.stalls)) {
+      Object.keys(arm.stalls).sort(numericKeySort).forEach(function (key) {
+        var motor = toMotorId(key);
+        var stall = arm.stalls[key];
+        var stallMs = isObj(stall) && typeof stall.stall_ms === 'number' ? stall.stall_ms : null;
+        var badge = el('span', {
+          className: 'badge b-stall',
+          text: 'M' + (motor === null ? key : motor) + ' 堵转' + (stallMs !== null ? ' ' + stallMs + 'ms' : '')
+        });
+        var title = [];
+        if (isObj(stall)) {
+          var reason = safeStr(stall.reason);
+          if (reason) title.push('reason=' + reason);
+          var action = safeStr(stall.action);
+          if (action) title.push('action=' + action);
+          if (typeof stall.position === 'number') title.push('position=' + stall.position);
+          if (typeof stall.goal === 'number') title.push('goal=' + stall.goal);
+        }
+        if (title.length) badge.setAttribute('title', title.join(' · '));
+        card.alarms.append(badge);
+      });
+    }
+
+    /* protections: { "1": {motor, reason, action, torque_off, value, ts} } */
+    if (isObj(arm.protections)) {
+      Object.keys(arm.protections).sort(numericKeySort).forEach(function (key) {
+        var motor = toMotorId(key);
+        var prot = arm.protections[key];
+        var reasonRaw = isObj(prot) ? safeStr(prot.reason) : '';
+        var reason = REASON_ZH[reasonRaw] || reasonRaw || '保护触发';
+        var torqueOff = isObj(prot) && prot.torque_off === true;
+        var badge = el('span', {
+          className: 'badge b-protection',
+          text: 'M' + (motor === null ? key : motor) + ' ' + reason + (torqueOff ? '·已断扭' : '')
+        });
+        var title = [];
+        if (isObj(prot)) {
+          if (reasonRaw) title.push('reason=' + reasonRaw);
+          var action = safeStr(prot.action);
+          if (action) title.push('action=' + action);
+          if (prot.value !== undefined) {
+            try { title.push('value=' + JSON.stringify(prot.value)); } catch (e) { /* ignore */ }
+          }
+        }
+        if (title.length) badge.setAttribute('title', title.join(' · '));
+        card.alarms.append(badge);
+      });
+    }
+  }
+
+  function renderChips(card) {
+    if (!isObj(card.arm)) {
+      card.chipsEmpty.hidden = false;
+      return;
+    }
+    var ids = motorIds(card.arm);
+    Array.from(card.chipsMap.keys()).forEach(function (motor) {
+      if (ids.indexOf(motor) >= 0) return;
+      var chip = card.chipsMap.get(motor);
+      if (chip) chip.root.remove();
+      card.chipsMap.delete(motor);
+    });
+    ids.forEach(function (motor) {
+      var chip = card.chipsMap.get(motor);
+      if (!chip) {
+        chip = createChip(card, motor);
+        card.chipsMap.set(motor, chip);
+        card.chips.append(chip.root);
+      }
+      updateChip(card, chip, motor);
+    });
+    var signature = ids.join(',');
+    if (signature !== card.chipOrder) {
+      card.chipOrder = signature;
+      ids.forEach(function (motor) { card.chips.append(card.chipsMap.get(motor).root); });
+    }
+    card.chipsEmpty.hidden = ids.length > 0;
+  }
+
+  function updateChip(card, chip, motor) {
+    var pending = card.pendingAll || card.pendingMotors.has(motor);
+    var busyArm = state.busyArms.has(card.id) || state.busyEstop;
+    var on = isMotorOn(card.arm, motor);
+    var known = hasTorqueInfo(card.arm, motor);
+    var cls = 'chip ';
+    if (pending) cls += 'pending';
+    else if (on) cls += 'on';
+    else if (known) cls += 'off';
+    else cls += 'unknown';
+    chip.root.className = cls;
+
+    if (pending) {
+      chip.stEl.textContent = '释放中';
+      chip.root.disabled = true;
+      chip.root.setAttribute('aria-label', '电机 ' + motor + ' 正在释放');
+      chip.root.setAttribute('title', '正在释放…');
+    } else if (on) {
+      chip.stEl.textContent = 'ON';
+      chip.root.disabled = busyArm;
+      chip.root.setAttribute('aria-label', '电机 ' + motor + ' torque ON，点击立即释放');
+      chip.root.setAttribute('title', '点击释放电机 ' + motor + ' 的 torque');
+    } else if (known) {
+      chip.stEl.textContent = 'OFF';
+      chip.root.disabled = true;
+      chip.root.setAttribute('aria-label', '电机 ' + motor + ' torque OFF（安全）');
+      chip.root.setAttribute('title', '电机 ' + motor + ' torque 已释放（安全）');
+    } else {
+      chip.stEl.textContent = '—';
+      chip.root.disabled = true;
+      chip.root.setAttribute('aria-label', '电机 ' + motor + ' torque 状态未知');
+      chip.root.setAttribute('title', '电机 ' + motor + ' torque 状态未知');
+    }
+  }
+
+  function updateReleaseButton(card) {
+    var busy = state.busyArms.has(card.id) || state.busyEstop;
+    card.releaseBtn.disabled = busy;
+    card.releaseBtn.setAttribute('aria-busy', busy ? 'true' : 'false');
+    var busyThisArm = state.busyArms.has(card.id);
+    setText(card.releaseMain, busyThisArm ? '释放中…' : (state.busyEstop ? 'E-STOP 执行中…' : '释放 TORQUE 全部'));
+    var ids = isObj(card.arm) ? motorIds(card.arm) : [];
+    var onCount = 0;
+    ids.forEach(function (m) { if (isMotorOn(card.arm, m)) onCount += 1; });
+    var sub;
+    if (busyThisArm) sub = '正在发送释放指令…';
+    else if (!ids.length) sub = '点击立即释放该臂全部电机';
+    else if (onCount > 0) sub = '当前 ' + onCount + '/' + ids.length + ' 个电机 ON · 单击立即释放，无需确认';
+    else sub = '全部 ' + ids.length + ' 个电机已断扭（安全状态）';
+    setText(card.releaseSub, sub);
+  }
+
+  function updateEnableZone(card) {
+    var show = state.allowEnable === true;
+    card.enableZone.hidden = !show;
+    if (!show) {
+      if (card.enablePanelOpen) closeEnablePanel(card);
+      return;
+    }
+    card.enableOpenBtn.hidden = card.enablePanelOpen;
+    if (card.enablePanelOpen) updateEnableConfirm(card);
+  }
+
+  function updateEnableConfirm(card) {
+    var typed = card.enableInput.value.trim();
+    var match = typed === card.id;
+    var busy = state.busyArms.has(card.id) || state.busyEstop;
+    card.enableConfirm.disabled = !match || busy || !card.enablePanelOpen;
+    if (card.enableStatus.dataset.mode === 'busy') return;
+    setText(card.enableStatus, typed && !match ? 'arm id 不匹配，无法确认' : '');
+  }
+
+  function openEnablePanel(card) {
+    if (!state.allowEnable) return;
+    card.enablePanelOpen = true;
+    card.enablePanel.hidden = false;
+    setText(card.enableWarn,
+      '危险：重新使能后机械臂会立即重新出力，可能发生跳变或挤压。请先托住机械臂、确认周围无人，' +
+      '再输入完整 arm id「' + card.id + '」确认。');
+    card.enableInput.value = '';
+    card.enableStatus.textContent = '';
+    delete card.enableStatus.dataset.mode;
+    updateEnableConfirm(card);
+    updateEnableZone(card);
+    try { card.enableInput.focus(); } catch (e) { /* ignore */ }
+  }
+
+  function closeEnablePanel(card) {
+    card.enablePanelOpen = false;
+    card.enablePanel.hidden = true;
+    card.enableInput.value = '';
+    card.enableStatus.textContent = '';
+    delete card.enableStatus.dataset.mode;
+    updateEnableConfirm(card);
+    if (state.allowEnable) card.enableOpenBtn.hidden = false;
+  }
+
+  /* ---------------- 动作：释放 torque ---------------- */
+  function clearPending(card, motors) {
+    if (!card) return;
+    if (Array.isArray(motors) && motors.length) {
+      motors.forEach(function (m) { card.pendingMotors.delete(m); });
+    } else {
+      card.pendingAll = false;
+      card.pendingMotors.clear();
+    }
+  }
+
+  function applyTorqueResult(armId, res) {
+    var arm = findArm(armId);
+    if (!arm) return;
+    var result = isObj(res) && isObj(res.result) ? res.result : null;
+    var torque = result && isObj(result.torque) ? result.torque : null;
+    if (!isObj(arm.torque)) arm.torque = {};
+    if (torque) {
+      Object.keys(torque).forEach(function (key) { arm.torque[key] = torque[key] === true; });
+    } else {
+      var enable = isObj(res) && res.enable === true;
+      var ids = isObj(res) ? asArray(res.motors).map(toMotorId).filter(function (n) { return n !== null; }) : [];
+      if (!ids.length) ids = motorIds(arm);
+      ids.forEach(function (m) { arm.torque[String(m)] = enable; });
+    }
+  }
+
+  function showResultWarnings(res) {
+    var result = isObj(res) && isObj(res.result) ? res.result : null;
+    var warnings = result && Array.isArray(result.warnings)
+      ? result.warnings.map(safeStr).filter(Boolean) : [];
+    if (warnings.length) toast('warn', 'armd 警告：' + warnings.join('；'), 9000);
+  }
+
+  async function releaseArm(armId, motors) {
+    if (!armId) return;
+    if (state.busyArms.has(armId) || state.busyEstop) return;
+    var card = state.cards.get(armId) || null;
+    var target = null;
+    if (Array.isArray(motors) && motors.length) {
+      target = motors.map(toMotorId).filter(function (n) { return n !== null; });
+      if (!target.length) return;
+    }
+
+    state.busyArms.add(armId);
+    if (card) {
+      if (target) target.forEach(function (m) { card.pendingMotors.add(m); });
+      else card.pendingAll = true;
+      updateReleaseButton(card);
+      renderChips(card);
+      updateEnableZone(card);
+    }
+
+    var path = '/api/arms/' + encodeURIComponent(armId) + '/torque/off';
+    var startedAt = nowMs();
+    try {
+      var res = await apiFetch(path, {
+        method: 'POST',
+        body: target ? { motors: target } : {},
+        timeoutMs: ACTION_TIMEOUT_MS
+      });
+      applyTorqueResult(armId, res);
+      showResultWarnings(res);
+      var elapsed = typeof res.elapsed_ms === 'number'
+        ? Math.round(res.elapsed_ms) : Math.round(nowMs() - startedAt);
+      var released = target ? ('电机 ' + target.join('、') + ' 已释放') : '已释放';
+      toast('ok', released + ' · ' + elapsed + 'ms');
+    } catch (err) {
+      toast('err', '释放失败：' + errorText(err) + '。请立即重试，或检查 armd 日志。', 9000);
+    } finally {
+      state.busyArms.delete(armId);
+      clearPending(card, target);
+      var latest = findArm(armId) || (card ? card.arm : null);
+      if (card && latest) updateCard(card, latest, card.index);
+      updateEstopUI();
+    }
+  }
+
+  /* ---------------- 动作：E-STOP ---------------- */
+  function applyEstopResults(res) {
+    var failures = [];
+    var results = isObj(res) && isObj(res.results) ? res.results : {};
+    Object.keys(results).forEach(function (armId) {
+      var entry = results[armId];
+      if (isObj(entry) && entry.ok === true) {
+        var arm = findArm(armId);
+        if (!arm) return;
+        var result = isObj(entry.result) ? entry.result : {};
+        var torque = isObj(result.torque) ? result.torque : null;
+        if (!isObj(arm.torque)) arm.torque = {};
+        if (torque) {
+          Object.keys(torque).forEach(function (key) { arm.torque[key] = torque[key] === true; });
+        } else {
+          motorIds(arm).forEach(function (m) { arm.torque[String(m)] = false; });
+        }
+      } else {
+        var err = isObj(entry) && isObj(entry.error) ? entry.error : null;
+        var codeRaw = err ? safeStr(err.code) : '';
+        var code = CODE_ZH[codeRaw] || codeRaw || '未知错误';
+        var msg = err ? safeStr(err.message) : '';
+        failures.push(armId + '：' + code + (msg ? '（' + msg + '）' : ''));
+      }
+    });
+    return failures;
+  }
+
+  async function estopAll() {
+    if (state.busyEstop) return;
+    var arms = currentArms().map(armIdOf).filter(Boolean);
+    state.busyEstop = true;
+    state.cards.forEach(function (card) {
+      card.pendingAll = true;
+      updateReleaseButton(card);
+      renderChips(card);
+      updateEnableZone(card);
+    });
+    updateEstopUI();
+
+    var startedAt = nowMs();
+    try {
+      var body = arms.length ? { arms: arms } : {};
+      var res = await apiFetch('/api/estop', { method: 'POST', body: body, timeoutMs: ACTION_TIMEOUT_MS });
+      var failures = applyEstopResults(res);
+      var elapsed = typeof res.elapsed_ms === 'number'
+        ? Math.round(res.elapsed_ms) : Math.round(nowMs() - startedAt);
+      if (failures.length) {
+        toast('err', 'E-STOP 部分失败：' + failures.join('；') + '。请对失败机械臂立即重试！', 12000);
+      } else {
+        var n = isObj(res.results) ? Object.keys(res.results).length : arms.length;
+        toast('ok', '已全部释放 · ' + elapsed + 'ms' + (n ? '（' + n + ' 条臂）' : ''));
+      }
+      Object.keys(isObj(res.results) ? res.results : {}).forEach(function (armId) {
+        var card = state.cards.get(armId);
+        if (!card) return;
+        var latest = findArm(armId) || card.arm;
+        if (latest) updateCard(card, latest, card.index);
+      });
+    } catch (err) {
+      toast('err', 'E-STOP 请求失败：' + errorText(err) + '。释放可能未执行，请立即重试！', 12000);
+    } finally {
+      state.busyEstop = false;
+      state.cards.forEach(function (card) {
+        card.pendingAll = false;
+        card.pendingMotors.clear();
+        var latest = findArm(card.id) || card.arm;
+        if (latest) updateCard(card, latest, card.index);
+      });
+      updateEstopUI();
+    }
+  }
+
+  function updateEstopUI() {
+    if (!dom.estopBtn) return;
+    dom.estopBtn.disabled = state.busyEstop;
+    dom.estopBtn.setAttribute('aria-busy', state.busyEstop ? 'true' : 'false');
+    setText(dom.estopLabel, state.busyEstop ? '释放中…' : '全部释放（E-STOP）');
+    var n = currentArms().length;
+    if (state.busyEstop) setText(dom.estopSub, '正在向所有机械臂发送 torque OFF…');
+    else if (n) setText(dom.estopSub, '将释放全部 ' + n + ' 条机械臂 · 失败会提示，可重试');
+    else setText(dom.estopSub, '将向 armd 发送全部机械臂释放请求');
+  }
+
+  /* ---------------- 动作：重新使能（危险，需输入 arm id） ---------------- */
+  async function tryEnable(card) {
+    if (!card || !card.enablePanelOpen) return;
+    if (!state.allowEnable) {
+      toast('err', 'armd 未允许 Web 重新使能（allow_enable=false）。', 8000);
+      closeEnablePanel(card);
+      return;
+    }
+    if (state.busyArms.has(card.id) || state.busyEstop) {
+      toast('info', '该机械臂正忙，请稍后再试。');
+      return;
+    }
+    if (card.enableInput.value.trim() !== card.id) {
+      updateEnableConfirm(card);
+      return;
+    }
+
+    state.busyArms.add(card.id);
+    card.enableStatus.dataset.mode = 'busy';
+    setText(card.enableStatus, '正在重新使能…');
+    card.enableConfirm.disabled = true;
+    card.enableCancel.disabled = true;
+    updateReleaseButton(card);
+    renderChips(card);
+
+    var startedAt = nowMs();
+    try {
+      var res = await apiFetch('/api/arms/' + encodeURIComponent(card.id) + '/torque/on', {
+        method: 'POST',
+        body: {},
+        timeoutMs: ACTION_TIMEOUT_MS
+      });
+      applyTorqueResult(card.id, res);
+      showResultWarnings(res);
+      var elapsed = typeof res.elapsed_ms === 'number'
+        ? Math.round(res.elapsed_ms) : Math.round(nowMs() - startedAt);
+      toast('warn', '已重新使能 torque · ' + elapsed + 'ms（危险动作，请确认机械臂行为）', 9000);
+      closeEnablePanel(card);
+    } catch (err) {
+      toast('err', '重新使能失败：' + errorText(err), 9000);
+      card.enableStatus.dataset.mode = 'error';
+      setText(card.enableStatus, '失败：' + errorText(err));
+    } finally {
+      state.busyArms.delete(card.id);
+      delete card.enableStatus.dataset.mode;
+      card.enableConfirm.disabled = false;
+      card.enableCancel.disabled = false;
+      updateEnableConfirm(card);
+      var latest = findArm(card.id) || card.arm;
+      if (latest) updateCard(card, latest, card.index);
+      updateEstopUI();
+    }
+  }
+
+  /* ---------------- 键盘快捷键 ---------------- */
+  function isInteractiveTarget(target) {
+    if (!target || !target.tagName) return false;
+    var tag = String(target.tagName).toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select' || tag === 'button' || tag === 'a') return true;
+    if (target.isContentEditable === true) return true;
+    return !!(target.closest && target.closest('[role="dialog"], [role="button"], [contenteditable="true"]'));
+  }
+
+  function onGlobalKeydown(ev) {
+    if (state.authModalOpen) return;
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    if (isInteractiveTarget(ev.target)) return;
+    var key = ev.key;
+    if (key === ' ' || key === 'Spacebar' || key === 'Space' || key === 'e' || key === 'E') {
+      ev.preventDefault();
+      void estopAll();
+      return;
+    }
+    if (/^[1-9]$/.test(key)) {
+      var idx = Number(key) - 1;
+      var list = currentArms();
+      if (idx < list.length) {
+        var id = armIdOf(list[idx]);
+        if (id) {
+          ev.preventDefault();
+          void releaseArm(id, null);
+        }
+      }
+    }
+  }
+
+  /* ---------------- 页脚 / 复制 ---------------- */
+  function renderFooter() {
+    var base = API_BASE || window.location.origin || '';
+    setText(dom.apiBase, base || '（同源）');
+    var curlOrigin = IS_FILE ? 'http://127.0.0.1:8791' : (window.location.origin || base);
+    setText(dom.curlExample, 'curl -s ' + curlOrigin + '/api/status');
+    dom.healthLink.href = curlOrigin + '/api/health';
+    updateTokenState();
+  }
+
+  function selectNodeText(node) {
+    var range = document.createRange();
+    range.selectNodeContents(node);
+    var sel = window.getSelection();
+    if (!sel) throw new Error('no selection');
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+
+  async function copyCurlText() {
+    var text = dom.curlExample.textContent || '';
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+        toast('ok', '已复制 curl 命令');
+        return;
+      }
+      throw new Error('clipboard unavailable');
+    } catch (e) {
+      try {
+        selectNodeText(dom.curlExample);
+        toast('info', '已选中命令，请手动复制（Ctrl/⌘ + C）');
+      } catch (e2) {
+        toast('err', '复制失败，请手动选择命令文本');
+      }
+    }
+  }
+
+  /* ---------------- 初始化 ---------------- */
+  function bindTokenModal() {
+    dom.tokenSave.addEventListener('click', function () {
+      var value = dom.tokenInput.value.trim();
+      if (!value) {
+        dom.tokenError.textContent = '请输入 token；或点击「清除已存 token」删除后取消。';
+        try { dom.tokenInput.focus(); } catch (e) { /* ignore */ }
+        return;
+      }
+      finishTokenModal(value);
+    });
+    dom.tokenCancel.addEventListener('click', function () { finishTokenModal(null); });
+    dom.tokenClear.addEventListener('click', function () { finishTokenModal(''); });
+    dom.tokenInput.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        dom.tokenSave.click();
+      } else if (ev.key === 'Escape') {
+        ev.preventDefault();
+        finishTokenModal(null);
+      }
+    });
+    dom.tokenModal.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        finishTokenModal(null);
+      }
+    });
+  }
+
+  function bindUi() {
+    dom.estopBtn.addEventListener('click', function () { void estopAll(); });
+    dom.staleRetry.addEventListener('click', function () {
+      toast('info', '正在重新连接 armd…');
+      void pollStatus();
+    });
+    dom.staleAction.addEventListener('click', openTokenModalManually);
+    dom.setTokenBtn.addEventListener('click', openTokenModalManually);
+    dom.copyCurl.addEventListener('click', function () { void copyCurlText(); });
+    document.addEventListener('keydown', onGlobalKeydown);
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) void pollStatus();
+    });
+  }
+
+  function init() {
+    renderFooter();
+    bindUi();
+    bindTokenModal();
+    updateTokenState();
+    updateConnectionUI();
+    updateEstopUI();
+    setText(dom.clock, fmtClock(new Date()));
+    window.setInterval(function () {
+      var now = new Date();
+      setText(dom.clock, fmtClock(now));
+      if (dom.clock) dom.clock.setAttribute('title', now.toLocaleString());
+    }, 1000);
+    window.setInterval(function () {
+      setText(dom.clock, fmtClock(new Date()));
+      updateConnectionUI();
+    }, 500);
+    void pollStatus();
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>

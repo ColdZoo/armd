@@ -5,6 +5,11 @@
     "tcp://0.0.0.0:8771"
   ],
   "token": "CHANGE_ME_TOKEN",
+  "web": {
+    "listen": "127.0.0.1:8791",
+    "token": null,
+    "allow_enable": false
+  },
   "arms": [
     {
       "id": "koch_v1_1:leader",

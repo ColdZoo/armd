@@ -22,6 +22,10 @@ armd 进程
 └── arm worker thread  每条总线一个：独占串口，执行命令 + 定时轮询 + 扇出发布
 ```
 
+- **v0.4.0 新增（可选，仅配置了 `web` 时）**：`web-listener` 线程 accept HTTP 连接，
+  每个连接再 spawn 一个短命 `web-conn-N` 线程；页面/API 编进二进制，动作经进程内 dispatch
+  投递到对应 worker 的 urgent 队列（与 RPC 同路径）。详见 §19。
+
 - **一条总线 = 一个 arm id = 一个 worker**。worker 是唯一碰串口的代码。
 - 客户端可多开（zeropose 两个页签、遥操作脚本、调试 CLI 同时连），互不影响；
   写命令按到达顺序串行执行。
@@ -529,3 +533,105 @@ profile_velocity_limit/profile_acceleration_limit/stall_load_pct/stall_current_m
   Velocity Limit 2000→265；`goal_pwm/profile_*` 连接时生效、reboot 后重下发、客户端写入被夹紧。
 - 真机：连接后 98=部署值、Shutdown 掩码正确（`arm.restore_safety` 修复 leader 的 0→53）、
   follower EEPROM 位置限位 min 从地址 52 正确读取（v0.2.0 的 50 是 bug）。
+
+## 19. v0.4.0 内置 Web 控制台
+
+**目标**：把 2026-11-22 事故的教训补齐到「操作路径」层——出事时最短的松臂动作应该是**点一下浏览器**，
+而不是找终端、连 Unix socket、记 RPC 名字。armd 进程内自带极简 HTTP 服务 + 单页控制台，
+核心动作是**一键快速释放每条机械臂的 torque**（fail-safe）与 E-stop。默认只监听 loopback、
+只允许释放；冻结接口契约见 `/tmp/armd-web-contract.md`，使用说明见
+[`docs/WEB-CONTROL.md`](WEB-CONTROL.md)。
+
+### 19.1 为什么不加外部依赖
+
+- 只依赖 `std`：`std::net::TcpListener` 同步 bind、`std::thread` 每连接一线程、手写 HTTP/1.1
+  解析与响应——无 tokio/axum/hyper、无模板引擎、无静态文件服务器。
+- 页面 `web/armd-control.html` 用 `include_str!` 编进二进制（内联 CSS/JS，无 CDN/外链/字体），
+  完全离线可用，交叉编译到 ARM 板后同样可用。
+- 代码量小（`src/web.rs` 约 600 行含单测），不改变 daemon 的依赖树与构建/部署方式
+  （`scripts/build-arm.sh`、systemd 单元、LaunchAgent 均不变）。
+- 代价：只支持 HTTP 短连接、无 TLS/keep-alive、不做并发压榨——对本场景（一个浏览器 + 少量 curl/脚本）
+  足够；高频/流式数据仍走 Unix socket RPC + 订阅。
+
+### 19.2 进程/线程模型（在 §2 基础上新增）
+
+```
+armd 进程（仅配置了 web 时）
+├── web-listener thread   TcpListener accept；每来一个连接 spawn 一个线程
+└── web-conn-N thread     read_request → route → write_response，处理完即退出（短命）
+```
+
+- 启动：`main` 里 `if let Some(web_cfg) = cfg.web { armd::web::spawn(daemon.clone(), web_cfg) }`；
+  `spawn` **同步 bind**（失败只记日志、不启动 Web），再起 listener 线程。
+- 连接线程短命：socket 读写超时 5s、`Connection: close`，不会长期堆积；单连接 panic 不影响 daemon。
+- 与 Unix/TCP RPC 监听、arm worker 完全并行；HTTP 动作最终仍投递到对应 worker 的 urgent 队列串行执行
+  （与 RPC 写命令同一路径），不存在新的总线并发。
+
+### 19.3 复用 RPC dispatch（不做第二套控制逻辑）
+
+- `Daemon::web_call(method, params)`：进程内直接调用现有 `dispatch`，返回与 NDJSON RPC 同构的
+  `result` / `RpcError`；`sub.*` 直接拒绝（HTTP 不做流式推送）。
+- 因此 HTTP 的 `torque/off`、`torque/on`、`estop` 与 RPC `arm.torque` / `arm.estop` **语义完全一致**：
+  同样的 urgent 队列、软限位、硬件保护、事件、`stats` 计数与审计；不会出现“Web 版安全策略不一样”。
+- `/api/status` = `arm.list` + 每臂 `arm.state` 的浅合并（与页面/其他客户端同源的状态缓存，
+  不额外占用总线）。
+- 错误映射：RPC `no_such_arm`/`unknown_method` → HTTP 404，`bad_request`/`queue_full` → 400，
+  `unauthorized` → 401，其余 → 500；统一 `{"ok":false,"error":{"code","message"}}`。
+
+### 19.4 HTTP 层（手写、有界）
+
+- 请求：只解析请求行/头/受 `Content-Length` 限制的 body；头 ≤ 16 KiB、body ≤ 64 KiB，超限 400。
+- 响应：`Content-Type: application/json; charset=utf-8`（页面 `text/html; charset=utf-8`）、
+  `Content-Length`、`Cache-Control: no-store`、`Connection: close`。
+- CORS：`Access-Control-Allow-Origin: *`、方法 `GET/POST/OPTIONS`、头
+  `Content-Type/Authorization/X-Armd-Token`；`OPTIONS` 返回 204。
+- 动作：`POST` + JSON body（可空）；`motors` 必须是 0~253 整数组；arm id 路径 percent-decode
+  （支持 `%3A` 等），未知路径 404，动作路径用错方法 405。
+- 页面：`GET /`、`/index.html`、`/armd-web` 返回内置 HTML，**不需要 token**（方便打开）；
+  页面之外的非 API 路径 404。
+
+### 19.5 鉴权与安全模型
+
+- 配置 `web.token`（非空）后所有 `/api/*` 校验三种来源之一：`Authorization: Bearer`、
+  `X-Armd-Token`、`?token=`；失败 401；比较用常量时间比较（`constant_time_eq`）。
+- **非 loopback 强制 token**：`check_security` 在 bind 前判断监听 host；`0.0.0.0`/LAN IP 等
+  不是 loopback 且 token 为空 → **不启动 Web 服务**（日志明确报错，daemon 其余功能照常）。
+  避免「把 8791 裸奔到 LAN」——LAN 内任何人都能卸力矩/看状态。
+- **release-only 默认**：`allow_enable=false` 时 `torque/on` 直接 403，且**不调用 dispatch、
+  不执行任何动作**。设计理由：Web 的攻击面（浏览器、LAN、可能的 token 泄露）换来的是“最多松臂”，
+  这是 fail-safe 方向；若让 HTTP 具备“重新上力矩”能力，最坏情况会变成“突然驱动机器人”，
+  必须显式配置 + 现场确认。重新上力矩的推荐路径仍是 Unix socket/CLI（本机、可审计）。
+- 页面（配置 token 时）在 `/api/*` 收到 401 后提示输入 token，并随请求带上；页面 GET 本身不需要 token
+  （只暴露静态 UI，不含数据）。
+- 明确不提供：TLS、用户体系、细粒度权限、审计落盘。远程访问走 SSH 隧道/VPN；Web 不是独立看门狗
+  （daemon 崩溃时 Web 一起失效，进程崩溃兜底是舵机 Bus Watchdog）。
+- 已知取舍：loopback 且无 token 时，本机浏览器里的任意网页理论上可向 `127.0.0.1:8791` 发 POST
+  （CORS 只阻止读响应，不阻止请求）；介意的话给 loopback 也配 token。
+
+### 19.6 页面架构
+
+- 单文件 `web/armd-control.html`：内联 CSS/JS、无外部资源、中文文案。
+- 数据：页面定时（1~2s）`GET /api/status` 拿臂列表与状态（快照，不订阅）；动作后立即重拉。
+- 交互：每臂卡片显示 label/连接/hz/力矩/温度电压/保护/堵转摘要，主按钮「释放 torque」
+  （fail-safe，无需二次确认）；E-stop 按钮（全臂或指定臂）；重新使能仅在 `allow_enable=true`
+  时出现且需显式确认（默认不可用）。
+- 无状态：页面不把 token 持久化到服务端；服务端不区分页面/脚本请求（都是普通 HTTP + token）。
+
+### 19.7 配置与部署
+
+- 配置：顶层可选 `web: {listen, token, allow_enable}`（全部有默认值，旧配置无需改动）；
+  `web` 缺省 = 不启动 HTTP 服务。`listen` 默认 `127.0.0.1:8791`（8790 是 `armd --docs` 文档站）。
+- 部署：本机 `127.0.0.1:8791`（零配置，浏览器打开即用）；LAN/手机用 `0.0.0.0:8791`
+  + `openssl rand -hex 24` token（air.my：`http://air.my:8791/`；ARM 板：`http://arm-board.my:8791/`，
+  macOS 防火墙需允许 armd 接收传入连接）。仓库 `configs/koch*.json` 均带 loopback 默认 `web` 块。
+- 完整使用/排障见 [`docs/WEB-CONTROL.md`](WEB-CONTROL.md)；冻结接口契约 `/tmp/armd-web-contract.md`。
+
+### 19.8 验收（单测 + 集成）
+
+- `src/web.rs` 单测：`listen_host` v4/v6 解析、loopback 判定、非 loopback 无 token 拒绝、
+  percent-decode/token 常量时间比较、arm action 路由解析、页面内容含 `/api/status` 与 `torque/off`。
+- 集成/手工：`GET /api/health`（version=0.4.0）、`GET /api/status`（arms 与 RPC 同源）、
+  先 `torque on` 再 `POST .../torque/off`（写寄存器后状态一致）、`POST /api/estop`、
+  配置 token 时无 token → 401、`allow_enable=false` 时 `torque/on` → 403 且未执行、
+  未知路径 → 404、`GET /` 返回页面；用
+  `curl -s -o /dev/null -w '%{http_code}'` 断言状态码。

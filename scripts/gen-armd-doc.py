@@ -171,6 +171,94 @@ safety_defaults = table(
 
 safety_notes = "".join(f"<li>{esc(n)}</li>" for n in SAFETY["notes"])
 
+# ---------------------------------------------------------------- Web 控制台（v0.4.0）
+WEB = API["web"]
+WEB_AUTH = WEB["auth"]
+
+web_quickstart = "".join(
+    f'<h3>{esc(q["title"])}</h3>\n    {code(q["code"])}' for q in WEB["quick_start"]
+)
+
+web_config = table(
+    ["配置项", "默认值", "说明"],
+    [
+        (f"<code>{esc(c['key'])}</code>", f"<code>{esc(c['default'])}</code>", esc(c["desc"]))
+        for c in WEB["config"]
+    ],
+)
+
+web_endpoints = (
+    table(
+        ["方法", "路径", "请求体", "鉴权", "成功响应", "说明"],
+        [
+            (
+                f"<code>{esc(e['method'])}</code>",
+                f"<code>{esc(e['path'])}</code>",
+                f"<code>{esc(e['body'])}</code>",
+                esc(e["auth"]),
+                f"<code>{esc(e['result'])}</code>",
+                esc(e["desc"]),
+            )
+            for e in WEB["endpoints"]
+        ],
+    )
+    + '<p class="muted">* 「需要」= 配置了非空 <code>web.token</code> 时；页面 <code>GET /</code> 不需要 token。</p>'
+)
+
+web_auth = (
+    f'<p>{esc(WEB_AUTH["when"])}</p><ul>'
+    + "".join(f"<li><code>{esc(w)}</code></li>" for w in WEB_AUTH["ways"])
+    + f'</ul><p>{esc(WEB_AUTH["fail"])}</p>'
+    + f'<div class="warn">{esc(WEB_AUTH["non_loopback"])}</div>'
+    + f'<p>生成 token：</p>{code(WEB_AUTH["token_cmd"])}'
+)
+
+web_limits = table(
+    ["项目", "限制"],
+    [(f"<code>{esc(x['item'])}</code>", esc(x["value"])) for x in WEB["limits"]],
+)
+
+web_http_errors = table(
+    ["HTTP", "code", "含义"],
+    [
+        (f"<code>{esc(x['http'])}</code>", f"<code>{esc(x['code'])}</code>", esc(x["meaning"]))
+        for x in WEB["http_errors"]
+    ],
+)
+
+web_curls = "".join(
+    f'<h3>{esc(c["title"])}</h3>\n    {code(c["code"])}' for c in WEB["curl_examples"]
+)
+
+web_notes = "".join(f"<li>{esc(n)}</li>" for n in WEB["security_notes"])
+
+web_section = f'''
+  <section class="block" id="web">
+    <h2>{esc(WEB["title"])}</h2>
+    <div class="note">{esc(WEB["intro"])}</div>
+    <h3>快速开始</h3>
+    {web_quickstart}
+    <h3>配置（config 顶层 web 块）</h3>
+    {web_config}
+    <h3>HTTP API</h3>
+    <p>请求/响应均为 JSON；成功统一带 <code>"ok":true</code>，
+    错误统一 <code>{{"ok":false,"error":{{"code","message"}}}}</code>。不支持 <code>sub.*</code> 订阅；
+    HTTP 与 Unix socket RPC 可同时使用；arm id 含 <code>:</code> 时客户端必须 URL-encode（<code>%3A</code>）。</p>
+    {web_endpoints}
+    <h3>鉴权 / CORS / 限额</h3>
+    {web_auth}
+    <p><b>CORS</b>：{esc(WEB["cors"])}</p>
+    <h4>限额</h4>
+    {web_limits}
+    <h4>HTTP 错误码</h4>
+    {web_http_errors}
+    <h3>curl 示例</h3>
+    {web_curls}
+    <h3>安全注意事项</h3>
+    <ul>{web_notes}</ul>
+  </section>
+'''
+
 changelog_html = "".join(
     f'<li><b>v{esc(c["version"])}</b>（{esc(c["date"])}）：'
     + "；".join(esc(i) for i in c["items"])
@@ -228,6 +316,7 @@ TOC = """
   <li><a href="#quickstart">快速开始</a></li>
   <li><a href="#architecture">架构与队列</a></li>
   <li><a href="#safety">安全层 / 硬件保护</a></li>
+  <li><a href="#web">Web 控制台（快速释放 torque）</a></li>
   <li><a href="#install">安装部署</a></li>
   <li><a href="#config">配置参考</a></li>
   <li><a href="#protocol">传输与协议</a></li>
@@ -344,6 +433,7 @@ HTML = f'''<!DOCTYPE html>
       <div class="card"><b>RPC + 发布订阅</b><br>Unix socket / TCP 上的 NDJSON；任意语言可接</div>
       <div class="card"><b>标定档案</b><br>zero/sign/grip 由 armd 持有，自动历史快照可恢复</div>
       <div class="card"><b>安全层 + 硬件保护</b><br>堵转/软限位/单电机隔离 + Bus Watchdog/Shutdown/过温欠压/E-stop（v0.3.0）</div>
+      <div class="card"><b>Web 控制台</b><br>浏览器一键释放 torque / E-stop；默认仅 loopback、release-only（v0.4.0）</div>
       <div class="card"><b>ARM 下位机</b><br>交叉编译 aarch64/armv7，systemd + TCP + token</div>
     </div>
     <div class="note">快速判断"该不该用 armd"：只要你的程序需要读/写机械臂舵机，就应该连 armd；
@@ -370,6 +460,14 @@ python3 clients/python/armd_client.py --socket /tmp/armd.sock state koch_v1_1:fo
     <h3>3. 网络/下位机场景</h3>
     {code('''armd --config /etc/armd/config.json       # 板上：listen 含 tcp://0.0.0.0:8771 + token
 python3 clients/python/armd_client.py --socket tcp://arm-board.my:8771 --token $ARMD_TOKEN arms''')}
+    <h3>4. 浏览器一键释放 torque（v0.4.0 Web 控制台）</h3>
+    {code('''# 配置顶层加 web 块（缺省 = 不启动；非 loopback 必须 token）：
+#   "web": {"listen": "127.0.0.1:8791", "token": null, "allow_enable": false}
+# 重启 armd 后打开（LAN/手机：listen=0.0.0.0:8791 + token → http://air.my:8791/）
+open http://127.0.0.1:8791/
+curl -s http://127.0.0.1:8791/api/health
+curl -s -X POST http://127.0.0.1:8791/api/torque/off \\
+  -H 'Content-Type: application/json' -d '{"arm":"koch_v1_1:follower"}' ''')}
   </section>
 
   <section class="block" id="architecture">
@@ -422,6 +520,8 @@ python3 clients/python/armd_client.py --socket tcp://arm-board.my:8771 --token $
     <ul>{safety_notes}</ul>
   </section>
 
+  {web_section.strip()}
+
   <section class="block" id="install">
     <h2>安装部署</h2>
     <h3>macOS（air.my）</h3>
@@ -451,6 +551,7 @@ sudo cat /run/armd/identity.json''')}
   "listen": ["unix:/tmp/armd.sock", "tcp://0.0.0.0:8771"],
   "token": "CHANGE_ME",
   "identity": "/run/armd/identity.json",
+  "web": {"listen": "127.0.0.1:8791", "token": null, "allow_enable": false},
   "arms": [
     {
       "id": "koch_v1_1:follower",
@@ -765,6 +866,37 @@ def render_markdown() -> str:
         lines.append(f"| `{d['field']}` | `{d['default']}` | {d['meaning']} |")
     lines += ["", "### 注意事项", ""]
     lines += [f"- {n}" for n in SAFETY["notes"]]
+    lines += [""]
+    lines += ["", f"## {WEB['title']}", "", WEB["intro"], "", "### 快速开始", ""]
+    for q in WEB["quick_start"]:
+        lines += [f"#### {q['title']}", "", "```", q["code"], "```", ""]
+    lines += ["### 配置（config 顶层 web 块）", "", "| 配置项 | 默认值 | 说明 |", "|---|---|---|"]
+    for c in WEB["config"]:
+        lines.append(f"| `{c['key']}` | `{c['default']}` | {c['desc']} |")
+    lines += [
+        "", "### HTTP API", "",
+        '请求/响应均为 JSON；成功统一带 `"ok":true`，错误统一 `{"ok":false,"error":{"code","message"}}`。'
+        "不支持 `sub.*` 订阅；HTTP 与 Unix socket RPC 可同时使用；arm id 含 `:` 时客户端必须 URL-encode（`%3A`）。",
+        "", "| 方法 | 路径 | 鉴权 | 请求体 | 成功响应 | 说明 |", "|---|---|---|---|---|---|",
+    ]
+    for e in WEB["endpoints"]:
+        lines.append(
+            f"| `{e['method']}` | `{e['path']}` | {e['auth']} | `{e['body']}` | `{e['result']}` | {e['desc']} |"
+        )
+    lines += ["", "\\* 「需要」= 配置了非空 `web.token` 时；页面 `GET /` 不需要 token。", "", "### 鉴权 / CORS / 限额", "", WEB_AUTH["when"], ""]
+    lines += [f"- `{w}`" for w in WEB_AUTH["ways"]]
+    lines += ["", WEB_AUTH["fail"], "", f"> {WEB_AUTH['non_loopback']}", "", "生成 token：", "", "```bash", WEB_AUTH["token_cmd"], "```", "",
+              f"CORS：{WEB['cors']}", "", "| 项目 | 限制 |", "|---|---|"]
+    for x in WEB["limits"]:
+        lines.append(f"| `{x['item']}` | {x['value']} |")
+    lines += ["", "| HTTP | code | 含义 |", "|---|---|---|"]
+    for x in WEB["http_errors"]:
+        lines.append(f"| `{x['http']}` | `{x['code']}` | {x['meaning']} |")
+    lines += ["", "### curl 示例", ""]
+    for c in WEB["curl_examples"]:
+        lines += [f"#### {c['title']}", "", "```bash", c["code"], "```", ""]
+    lines += ["### 安全注意事项", ""]
+    lines += [f"- {n}" for n in WEB["security_notes"]]
     lines += [""]
     lines += ["## 错误码", "", "| 错误码 | 含义 |", "|---|---|"]
     for e in API["errors"]:

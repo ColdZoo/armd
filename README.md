@@ -24,6 +24,49 @@ Unix socket 上的 **RPC + 发布订阅**；zeropose 等程序不再直接读串
 - 之前每个客户端各自轮询：60Hz×N 个进程 = 总线负载翻倍，定时抖动也各自承担。
 - armd 里**一次轮询 → 分发给所有订阅者**，总线只被一个线程按固定节拍访问。
 
+## Web 控制台 · 快速释放 torque（v0.4.0）
+
+![armd Web 控制台](docs/screenshots/web-console-desktop.png)
+
+**出事时最短的一条松臂路径**：armd 进程内自带极简 HTTP 服务 + 单页控制台，
+浏览器/手机打开就能**一键快速释放每条机械臂的 torque**（fail-safe 动作）或触发 E-stop。
+页面与 API 全部编进二进制，无外部框架/静态文件/CDN，离线局域网可用；动作复用
+`arm.torque`/`arm.estop` 的 RPC 语义与安全层，默认**只能释放、不能重新上力矩**。
+
+```json
+"web": {
+  "listen": "127.0.0.1:8791",
+  "token": null,
+  "allow_enable": false
+}
+```
+
+（`web` 位于 `~/.config/armd/config.json` 顶层，缺省 = 不启动 Web，本仓库 `configs/*.json`
+已带此块。`listen` 默认 loopback，非 loopback 必须配 token；`token` 设置后所有 `/api/*`
+需鉴权，生成用 `openssl rand -hex 24`；`allow_enable` 默认 `false`：HTTP 只能释放/急停。）
+
+```bash
+launchctl kickstart -k gui/$(id -u)/com.armd    # 重启（日志 /tmp/armd.log）
+open http://127.0.0.1:8791/                     # 控制台（/armd-web 等价）
+curl -s http://127.0.0.1:8791/api/health        # 健康检查
+curl -s -X POST http://127.0.0.1:8791/api/arms/koch_v1_1%3Afollower/torque/off \
+  -H 'Content-Type: application/json' -d '{}'   # 一键释放（arm id 里的 : 用 %3A）
+curl -s -X POST http://127.0.0.1:8791/api/estop \
+  -H 'Content-Type: application/json' -d '{}'   # E-stop 全部臂
+curl -s -X POST http://127.0.0.1:8791/api/torque/on \
+  -H 'Content-Type: application/json' -d '{"arm":"koch_v1_1:follower"}'
+# → 403 forbidden（allow_enable=false，不执行任何动作）；重新使能请用 Unix socket/CLI
+```
+
+- **LAN/手机（air.my）**：`~/.config/armd/config.json` 里把 `listen` 改成 `"0.0.0.0:8791"`、
+  `token` 填 `openssl rand -hex 24` 的输出（非空 token 是强制的），重启 armd 后手机浏览器打开
+  **<http://air.my:8791/>**，在页面提示处输入 token 即可。macOS 防火墙需允许 armd 接收传入连接。
+- **安全默认**：默认只听 loopback；`allow_enable=false` 时 Web 只做 fail-safe 动作；
+  **释放后失去保持力，点按钮前先托住机械臂**；不要直接映射到公网（远程用 SSH 隧道/VPN）。
+- 端口约定：**8791 = Web 控制台**（armd 内置），8790 = 文档站（`armd --docs`）。
+- 完整说明（API 全表、鉴权/CORS/限额、LAN/手机、排障、安全 checklist）：
+  [`docs/WEB-CONTROL.md`](docs/WEB-CONTROL.md)。
+
 ## 安全层（v0.3.0：堵转 + 硬件保护）
 
 2026-11-22 事故：从臂肘部（motor 3）顶住机械限位持续输出力矩 → 舵机 latch `hardware error 0x80`
@@ -39,6 +82,7 @@ v0.2.0 建立三道防线；v0.3.0 对照开源实现（[`docs/SAFETY-RESEARCH.m
 | ② 软限位 | 写 `Goal_Position(116)` 前按 `Operating_Mode` 拦截：位置模式(3) 用 `0..4095` + EEPROM Min/Max；扩展位置模式(4，主臂) 只用 `±1,048,575` 绝对范围，不套 EEPROM 限位 | `soft_limits=true`, `soft_limit_mode="clamp"` |
 | ③ 单电机故障隔离 + fd 生命周期 | 单电机 hardware error/连续无响应只记 `motor_errors`，`connected` 保持 true；`Link` open 前先 close、读失败 3 次先释放 fd 再重连 | 无需配置 |
 | ④ 硬件/固件层保护（v0.3.0） | 状态包 bit7=Alert 时读 Hardware_Error_Status(70) 得真实原因并 torque OFF；Bus Watchdog(98) daemon 崩溃兜底；Shutdown(63) 审计 + `arm.restore_safety`；过温(55℃ 预警/65℃ off)、欠压(按电机阈值)、负载/电流过载；`goal_pwm`/`profile_*` 输出限幅、`goal_max_delta` 防目标突变；`arm.estop` 一键卸力 | `torque_off_on_hardware_error=true`、`max_temperature_c=65`、`bus_watchdog_ms=0`（部署 2000）、`shutdown_audit=true` |
+| ⑤ Web 控制台（v0.4.0） | 内置 HTTP 服务 + 单页控制台：浏览器/手机**一键快速释放每条臂 torque**（fail-safe）、E-stop；动作复用 `arm.torque`/`arm.estop` 与安全层，默认 release-only（不能远程上力矩）；非 loopback 强制 token | `web.listen="127.0.0.1:8791"`、`web.allow_enable=false` |
 
 - 夹爪夹住物体时 Goal-Present 长期有偏差属正常，shipped configs 用 `stall_exclude_motors: [6]`
   把夹爪排除出堵转自动保护（事故中的 motor 3 不排除）。
@@ -94,6 +138,11 @@ launchctl bootout gui/$(id -u)/com.armd         # 停止
 ```json
 {
   "socket": "/tmp/armd.sock",
+  "web": {
+    "listen": "127.0.0.1:8791",
+    "token": null,
+    "allow_enable": false
+  },
   "arms": [
     {
       "id": "koch_v1_1:follower",
@@ -137,6 +186,9 @@ launchctl bootout gui/$(id -u)/com.armd         # 停止
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
+| `web.listen` | `"127.0.0.1:8791"` | Web 控制台/HTTP API 监听地址（v0.4.0，**顶层** `web` 块）。`web` 字段缺省 = 不启动 Web；非 loopback（如 `0.0.0.0:8791`）必须配 token，否则拒绝启动 Web 服务 |
+| `web.token` | `null` | Web API 令牌；设置后所有 `/api/*` 需要 `Authorization: Bearer <token>` / `X-Armd-Token` / `?token=`。生成：`openssl rand -hex 24` |
+| `web.allow_enable` | `false` | 是否允许 HTTP API 重新使能 torque。默认 false：Web 只能释放/急停，不能上力矩 |
 | `id` | — | 对外 arm id；zeropose 用 `<robot>:<role>` |
 | `port` | — | 串口设备路径（`sim: true` 时可空） |
 | `baud` | 1000000 | 总线波特率 |
@@ -193,6 +245,11 @@ NDJSON over Unix socket / TCP，完整参数/返回见 [`docs/api.json`](docs/ap
 
 错误码新增 `soft_limit`（软限位 reject）与 `not_sim`（sim.inject 用在真机臂）。
 
+另有 **内置 HTTP API（v0.4.0，Web 控制台）**，与 Unix socket RPC 并存，动作语义一致：
+`GET /api/health`、`GET /api/status`、`POST /api/arms/{arm}/torque/off|on`、
+`POST /api/torque/off|on`、`POST /api/estop`；默认只绑 `127.0.0.1:8791` 且 `torque/on` 返回
+403（`allow_enable=false`）。完整表与 curl 示例见 [`docs/WEB-CONTROL.md`](docs/WEB-CONTROL.md)。
+
 ## 标定档案（profile）
 
 标定数据（零位 / 方向 / 夹爪行程）由 armd 持有，**所有应用通过 RPC 读写**，不再各存一份：
@@ -213,6 +270,7 @@ python3 clients/python/armd_client.py --socket /tmp/armd.sock profile koch_v1_1:
 - **HTML 文档（自包含，可直接浏览器打开）**：[`docs/armd.html`](docs/armd.html) —— 架构、配置、协议、全部 RPC 方法、事件、安全层、profile、示例、排障 FAQ
 - **机器可读规范**：[`docs/api.json`](docs/api.json)（HTML 由它生成：`python3 scripts/gen-armd-doc.py`）
 - **安全层冻结规范**：[`docs/SAFETY-DESIGN.md`](docs/SAFETY-DESIGN.md)（接口/行为语义的唯一事实源；v0.3.0 见 §9）
+- **Web 控制台/HTTP API（v0.4.0）**：[`docs/WEB-CONTROL.md`](docs/WEB-CONTROL.md) —— 快速释放 torque、API 全表、鉴权/安全模型、LAN/手机访问、排障
 - **事故记录**：[`docs/INCIDENT-2026-11-22.md`](docs/INCIDENT-2026-11-22.md)（fd 泄漏 / 0x80 根因与时间线）
 - **安全机制调研**：[`docs/SAFETY-RESEARCH.md`](docs/SAFETY-RESEARCH.md)（lerobot/ROBOTIS/microduck 对照，v0.3.0 设计依据）
 - **本地文档站**：`armd --docs`（默认 http://127.0.0.1:8790/ ，`/api.json` 给程序读）；
@@ -366,6 +424,10 @@ ARMD_TOKEN=$ARMD_TOKEN python -m zeropose --armd tcp://arm-board.my:8771
   目前 armd 默认维持 `Torque_Enable` 不变（不主动上电/断电），上电保持姿态属于应用层策略。
 - 网络传输（NDJSON，60Hz×6 电机 ≈ 1–2 KB/s）带宽压力很小；但延迟从本机 <1ms 变成 Wi-Fi/LAN 的 2–20ms，
   遥操作类应用建议在客户端做插值/前瞻。
+- **Web 控制台（v0.4.0）**：板上配置默认 `web.listen="127.0.0.1:8791"`（只有板上本机能访问）；
+  要让 air.my/手机通过 LAN 打开，把 `web.listen` 改成 `0.0.0.0:8791` 并设置非空
+  `web.token`（`openssl rand -hex 24`），重启 armd 后访问 `http://arm-board.my:8791/`。
+  非 loopback 未配 token 时 armd 会拒绝启动 Web 服务（日志有明确报错）。
 
 ## 结构
 
@@ -376,8 +438,11 @@ src/arm.rs        每臂 worker：队列/轮询/状态缓存/发布/重连
 src/server.rs     Unix socket / TCP RPC + 发布订阅（NDJSON），单实例锁、identity 文件
 src/config.rs     配置（含 v0.2.0 安全层字段）
 src/safety.rs     安全层纯逻辑（stall 计时/错误位命名/软限位，可单测）
+src/web.rs        内置 Web 控制台 + HTTP API（v0.4.0；std 实现、无新依赖、复用 RPC dispatch）
+web/armd-control.html  单页控制台（include_str! 编进二进制，无外部资源）
 clients/python/   Python 客户端
 docs/DESIGN.md    架构、RPC 协议全文、队列与背压、安全层/fd 生命周期/软限位
+docs/WEB-CONTROL.md  Web 控制台/HTTP API 使用文档（v0.4.0）
 docs/SAFETY-DESIGN.md  安全层冻结规范（接口/行为语义；v0.3.0 §9）
 docs/SAFETY-RESEARCH.md  开源实现安全机制调研（v0.3.0 设计依据）
 docs/INCIDENT-2026-11-22.md  2026-11-22 fd 泄漏/0x80 事故记录

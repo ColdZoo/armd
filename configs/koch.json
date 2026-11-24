@@ -1,5 +1,10 @@
 {
   "socket": "/tmp/armd.sock",
+  "web": {
+    "listen": "127.0.0.1:8791",
+    "token": null,
+    "allow_enable": false
+  },
   "arms": [
     {
       "id": "koch_v1_1:leader",
