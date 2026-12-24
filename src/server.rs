@@ -183,7 +183,11 @@ impl Daemon {
                             conn_id += 1;
                             daemon.spawn_conn(Box::new(s), conn_id);
                         }
-                        Err(e) => eprintln!("[armd] accept error (unix): {e}"),
+                        Err(e) => {
+                            eprintln!("[armd] accept error (unix): {e}");
+                            // EMFILE/ENFILE 等错误时退避，避免空转并每秒刷出海量日志（会撑爆磁盘）
+                            std::thread::sleep(Duration::from_millis(500));
+                        }
                     }
                 }
             }));
@@ -202,7 +206,11 @@ impl Daemon {
                             conn_id += 1;
                             daemon.spawn_conn(Box::new(s), conn_id);
                         }
-                        Err(e) => eprintln!("[armd] accept error (tcp): {e}"),
+                        Err(e) => {
+                            eprintln!("[armd] accept error (tcp): {e}");
+                            // 同上：accept 失败可能持续发生，必须退避防止 CPU/日志风暴
+                            std::thread::sleep(Duration::from_millis(500));
+                        }
                     }
                 }
             }));

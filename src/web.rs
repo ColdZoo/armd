@@ -68,7 +68,11 @@ pub fn spawn(daemon: Arc<Daemon>, cfg: WebConfig) {
                             })
                             .ok();
                     }
-                    Err(e) => eprintln!("[armd] web accept error: {e}"),
+                    Err(e) => {
+                        eprintln!("[armd] web accept error: {e}");
+                        // 客户端泄漏等原因把 fd 用尽时，accept 会持续失败；退避避免空转刷日志
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
                 }
             }
         })

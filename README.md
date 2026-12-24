@@ -130,7 +130,8 @@ armd_client torque-off koch_v1_1:follower    # 应急卸力矩
 armd_client --socket /tmp/armd-sim.sock sim-inject sim stall --motors 3
 ```
 
-air.my 上已装 LaunchAgent `com.armd`（登录自启 + 崩溃重启，日志 `/tmp/armd.log`）：
+air.my 上已装 LaunchAgent `com.armd`（登录自启 + 崩溃重启，日志 `/tmp/armd.log`；
+plist 里设了 `SoftResourceLimits.NumberOfFiles=4096`，改 plist 后需 `bootout` + `bootstrap` 才生效）：
 
 ```bash
 launchctl kickstart -k gui/$(id -u)/com.armd    # 重启
@@ -314,6 +315,29 @@ launchctl kickstart -k gui/$(id -u)/com.armd
 
 fd 不变量：connected 期间 `stats.opens - stats.closes == 1`（恰好一个 live 句柄），断线释放后相等；
 差值 >1 才是泄漏。可用 `arm.sim.inject kind="transport_error"` 在 sim 臂上验证释放路径。
+
+### 进程还在但 Web/RPC 无响应（连接 fd 耗尽，2026-12-24 事故）
+
+症状：`armd` 进程和端口都在，`/api/health` 却 `Connection reset by peer`；日志反复刷
+`accept error (unix): Too many open files`。现场证据：armd 251 个 fd（约 120 条客户端连接，每连接
+占 2 个 fd）、`zeropose` 147 个 fd + 4000+ 线程。根因是 zeropose 在 armd 掉线重试时 `open()` 失败
+却没有关闭已建立的 client/订阅（已修复，见 zeropose 侧 `ArmdBackend.open()` 的 finally 清理），
+把 armd 默认 256 的 fd 上限耗尽；随后 armd 连串口重连的 `open()` 都拿不到 fd，于是永久卡死。
+**LaunchAgent 的 KeepAlive 只在进程退出时生效，对“活着但不可用”无效**，所以它不会自动恢复。
+
+排障与处置：
+
+```bash
+lsof -p $(pgrep -x armd) | wc -l        # ~256 即 fd 耗尽
+lsof -p $(pgrep -x armd) | awk '{print $5}' | sort | uniq -c  # 看 unix/TCP/串口 fd 数量
+ps -M <zeropose-pid> | wc -l            # 客户端线程数异常（本事故 4000+）
+lsof +L1                                 # 已删除但仍被占用的大文件（本事故 /tmp/armd.log 17GB）
+launchctl kickstart -k gui/$(id -u)/com.armd     # 重启释放全部 fd
+launchctl kickstart -k gui/$(id -u)/com.zeropose.web  # 同时清掉泄漏的客户端
+```
+
+防御：armd accept 出错会退避 500ms（不再空转刷日志）；air.my 的 com.armd LaunchAgent 已设
+`SoftResourceLimits.NumberOfFiles=4096`。不要只看 launchd 状态，服务“活着”不等于“可用”。
 
 ### 舵机 latched `hardware error 0x80`（hardware_alert）
 
